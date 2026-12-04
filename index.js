@@ -1,34 +1,109 @@
 /**
- * @utexo/rgb-lib-bare - JavaScript wrapper providing the same API as @utexo/rgb-lib (SWIG)
+ * @utexo/rgb-lib-bare - JavaScript API over the rgb-lib C FFI
+ * (https://github.com/UTEXO-Protocol/rgb-lib, bindings/c-ffi).
  *
- * This module wraps the bare native addon binding to present the same
- * class-based interface that rgb-lib-client.ts expects.
+ * Methods take their arguments in the order of the C FFI (wallet first,
+ * then `online` where the operation needs one). Arguments are serialized per
+ * parameter the way the C FFI reads them:
+ *   - plain strings (ids, addresses, PSBTs, paths) are passed as is
+ *   - numbers (amounts, fee rates, timestamps) accept number, bigint or string
+ *   - amount lists accept an array of number, bigint or string
+ *   - structured values (assignments, filters, options) accept an object or
+ *     a JSON string
+ *   - `online` is the Online returned by goOnline, or its JSON string
+ * Results the C FFI returns as JSON are parsed; PSBTs, addresses, txids and
+ * paths are returned as strings.
  */
 
 const binding = require('./binding')
 
-/**
- * Parse JSON result from C FFI. Returns raw value if not valid JSON.
- */
-function parseResult (raw) {
-  if (typeof raw !== 'string') return raw
-  try { return JSON.parse(raw) } catch { return raw }
+// ============================================================================
+// Argument serialization
+// ============================================================================
+
+function isNil (value) {
+  return value === null || value === undefined
+}
+
+/** Plain string parameter. Numbers and bigints are converted with String(). */
+function str (value) {
+  if (isNil(value)) return null
+  if (typeof value === 'string') return value
+  if (typeof value === 'number' || typeof value === 'bigint') return String(value)
+  throw new TypeError(`Expected a string, got ${typeof value}`)
+}
+
+/** Numeric parameter read by the C FFI from a decimal string. */
+function num (value) {
+  if (isNil(value)) return null
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new TypeError(`Expected a finite number, got ${value}`)
+    return String(value)
+  }
+  if (typeof value === 'bigint' || typeof value === 'string') return String(value)
+  throw new TypeError(`Expected a number, bigint or numeric string, got ${typeof value}`)
+}
+
+/** List of amounts, sent as a JSON array of decimal strings. */
+function nums (values) {
+  if (isNil(values)) return null
+  if (typeof values === 'string') return values
+  if (!Array.isArray(values)) throw new TypeError('Expected an array of amounts')
+  return JSON.stringify(values.map(num))
 }
 
 /**
- * Ensure a value is a string for C FFI. Arrays/objects → JSON.stringify,
- * numbers → String(), null/undefined → null (C FFI handles NULL).
+ * Structured parameter. Strings are taken as already-serialized JSON. Bigints
+ * are written as JSON numbers so u64 amounts above 2^53 keep their value.
  */
-function toFFIString (val) {
-  if (val === null || val === undefined) return null
-  if (typeof val === 'string') return val
-  if (typeof val === 'number' || typeof val === 'bigint') return String(val)
-  // Arrays, objects → JSON string
-  return JSON.stringify(val)
+function json (value) {
+  if (isNil(value)) return null
+  if (typeof value === 'string') return value
+  return JSON.stringify(value, (key, v) =>
+    typeof v === 'bigint' ? JSON.rawJSON(v.toString()) : v)
+}
+
+/**
+ * JSON value that may itself be a string, such as an enum variant name.
+ * A string that is valid JSON is passed as is; any other string is a variant
+ * name and is quoted.
+ */
+function jsonValue (value) {
+  if (isNil(value)) return null
+  if (typeof value !== 'string') return json(value)
+  try {
+    JSON.parse(value)
+    return value
+  } catch {
+    return JSON.stringify(value)
+  }
+}
+
+function bool (value) {
+  return !!value
+}
+
+function online (value) {
+  if (isNil(value)) return null
+  if (value instanceof Online) return value.toString()
+  return json(value)
+}
+
+/**
+ * Parses a C FFI JSON result. Integers beyond Number.MAX_SAFE_INTEGER (u64
+ * amounts, ids) are returned as bigint so they keep their exact value.
+ */
+function parse (raw) {
+  if (raw === undefined) return undefined
+  return JSON.parse(raw, (key, v, context) =>
+    typeof v === 'number' && !Number.isSafeInteger(v) && context &&
+    /^-?\d+$/.test(context.source)
+      ? BigInt(context.source)
+      : v)
 }
 
 // ============================================================================
-// Enums (matching SWIG exports)
+// Enums
 // ============================================================================
 
 const DatabaseType = Object.freeze({
@@ -37,8 +112,10 @@ const DatabaseType = Object.freeze({
 
 const AssetSchema = Object.freeze({
   Nia: 'Nia',
+  Uda: 'Uda',
   Cfa: 'Cfa',
-  Uda: 'Uda'
+  Ifa: 'Ifa',
+  Bfa: 'Bfa'
 })
 
 const BitcoinNetwork = Object.freeze({
@@ -49,67 +126,40 @@ const BitcoinNetwork = Object.freeze({
   Regtest: 'Regtest'
 })
 
+const WitnessVersion = Object.freeze({
+  SegWitV0: 'SegWitV0',
+  Taproot: 'Taproot'
+})
+
 // ============================================================================
-// WalletData
+// Online
 // ============================================================================
 
-class WalletData {
-  constructor (data) {
-    if (typeof data === 'string') {
-      this._json = data
-    } else {
-      this._json = JSON.stringify(data)
-    }
+/**
+ * The online session returned by goOnline. It is plain data (the C FFI's
+ * JSON), so it owns no native resource and needs no explicit release.
+ */
+class Online {
+  constructor (jsonText) {
+    this._json = jsonText
+    /** Parsed session; ids above 2^53 are bigint. */
+    this.data = parse(jsonText)
   }
 
   toString () {
     return this._json
   }
-}
 
-// ============================================================================
-// Online handle wrapper
-// ============================================================================
-
-class Online {
-  constructor (handle) {
-    this._handle = handle
-  }
-
-  drop () {
-    if (this._handle) {
-      binding.freeOnline(this._handle)
-      this._handle = null
-    }
-  }
-}
-
-// ============================================================================
-// Invoice
-// ============================================================================
-
-class Invoice {
-  constructor (invoiceString) {
-    this._handle = binding.invoiceNew(invoiceString)
-  }
-
-  invoiceData () {
-    return binding.invoiceData(this._handle)
-  }
-
-  invoiceString () {
-    return binding.invoiceString(this._handle)
-  }
-
-  toString () {
-    return this.invoiceString()
-  }
-
-  drop () {
-    if (this._handle) {
-      binding.freeInvoice(this._handle)
-      this._handle = null
-    }
+  /**
+   * Serializes to the C FFI JSON. Large integers are emitted from their
+   * original text, so ids keep their value.
+   */
+  toJSON () {
+    return JSON.parse(this._json, (key, v, context) =>
+      typeof v === 'number' && !Number.isSafeInteger(v) && context &&
+      /^-?\d+$/.test(context.source)
+        ? JSON.rawJSON(context.source)
+        : v)
   }
 }
 
@@ -117,373 +167,383 @@ class Invoice {
 // Wallet
 // ============================================================================
 
-// rgb-lib dev branch split the old WalletData into (walletData, keys).
-// These are the fields that belong to SinglesigKeys in the new API.
-const KEY_FIELDS = [
-  'accountXpubVanilla',
-  'accountXpubColored',
-  'vanillaKeychain',
-  'masterFingerprint',
-  'mnemonic',
-  // snake_case fallback (some callers pass this)
-  'account_xpub_vanilla',
-  'account_xpub_colored',
-  'vanilla_keychain',
-  'master_fingerprint'
-]
-
-function splitWalletDataAndKeys (combined) {
-  const walletData = {}
-  const keys = {}
-  for (const [k, v] of Object.entries(combined)) {
-    if (KEY_FIELDS.includes(k)) {
-      keys[k] = v
-    } else {
-      walletData[k] = v
-    }
-  }
-  return { walletData, keys }
-}
-
 class Wallet {
-  constructor (walletDataOrBoth, keysArg) {
-    let walletJson, keysJson
-
-    if (keysArg != null) {
-      // New API: caller provides walletData + keys separately
-      walletJson = walletDataOrBoth instanceof WalletData
-        ? walletDataOrBoth.toString()
-        : (typeof walletDataOrBoth === 'string' ? walletDataOrBoth : JSON.stringify(walletDataOrBoth))
-      keysJson = typeof keysArg === 'string' ? keysArg : JSON.stringify(keysArg)
-    } else {
-      // Backward compat: caller provides one combined object (old v0.3.0-beta.15 shape).
-      // Split it into walletData + keys before calling the new C FFI.
-      let combined
-      if (walletDataOrBoth instanceof WalletData) {
-        combined = JSON.parse(walletDataOrBoth.toString())
-      } else if (typeof walletDataOrBoth === 'string') {
-        combined = JSON.parse(walletDataOrBoth)
-      } else {
-        combined = walletDataOrBoth
-      }
-      const { walletData, keys } = splitWalletDataAndKeys(combined)
-      walletJson = JSON.stringify(walletData)
-      keysJson = JSON.stringify(keys)
+  /**
+   * @param {object|string} walletData WalletData (dataDir, bitcoinNetwork,
+   *   databaseType, maxAllocationsPerUtxo, supportedSchemas, ...)
+   * @param {object|string} keys SinglesigKeys (accountXpubVanilla,
+   *   accountXpubColored, masterFingerprint, mnemonic, witnessVersion, ...)
+   */
+  constructor (walletData, keys) {
+    if (walletData === Wallet._fromHandle) {
+      this._handle = keys
+      return
     }
-
-    this._handle = binding.newWallet(walletJson, keysJson)
+    if (isNil(walletData) || isNil(keys)) {
+      throw new TypeError('new Wallet(walletData, keys) requires both arguments')
+    }
+    this._handle = binding.newWallet(json(walletData), json(keys))
   }
 
-  goOnline (skipConsistencyCheck, electrumUrl) {
-    const handle = binding.goOnline(this._handle, !!skipConsistencyCheck, electrumUrl)
-    return new Online(handle)
+  /**
+   * Load an existing wallet.
+   * @param {string} dataDir the same base dataDir given to new Wallet()
+   * @param {string} masterFingerprint
+   * @param {string|null} [mnemonic] omit for a watch-only wallet
+   */
+  static load (dataDir, masterFingerprint, mnemonic = null) {
+    const handle = binding.loadWallet(str(dataDir), str(masterFingerprint), str(mnemonic))
+    return new Wallet(Wallet._fromHandle, handle)
   }
 
-  getAddress () {
-    return binding.getAddress(this._handle)
+  get _h () {
+    if (!this._handle) throw new Error('Wallet has been dropped')
+    return this._handle
   }
 
-  getAssetBalance (assetId) {
-    return parseResult(binding.getAssetBalance(this._handle, assetId))
-  }
-
-  getBtcBalance (online, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.getBtcBalance(this._handle, onlineHandle || null, !!skipSync))
-  }
-
-  getFeeEstimation (online, blocks) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.getFeeEstimation(this._handle, onlineHandle, toFFIString(blocks)))
-  }
-
-  listAssets (filterAssetSchemas) {
-    return parseResult(binding.listAssets(this._handle, toFFIString(filterAssetSchemas)))
-  }
-
-  listTransfers (assetIdOpt) {
-    return parseResult(binding.listTransfers(this._handle, assetIdOpt || null))
-  }
-
-  listTransactions (online, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.listTransactions(this._handle, onlineHandle, !!skipSync))
-  }
-
-  listUnspents (online, settledOnly, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.listUnspents(this._handle, onlineHandle, !!settledOnly, !!skipSync))
-  }
-
-  sync (online) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.sync(this._handle, onlineHandle))
-  }
-
-  refresh (online, assetIdOpt, filter, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.refresh(this._handle, onlineHandle, assetIdOpt || null, toFFIString(filter), !!skipSync))
-  }
-
-  createUtxos (online, upTo, numOpt, sizeOpt, feeRate, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.createUtxos(this._handle, onlineHandle, !!upTo,
-      toFFIString(numOpt), toFFIString(sizeOpt), toFFIString(feeRate), !!skipSync))
-  }
-
-  createUtxosBegin (online, upTo, numOpt, sizeOpt, feeRate, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return binding.createUtxosBegin(this._handle, onlineHandle, !!upTo,
-      toFFIString(numOpt), toFFIString(sizeOpt), toFFIString(feeRate), !!skipSync)  // returns raw PSBT string
-  }
-
-  createUtxosEnd (online, signedPsbt, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.createUtxosEnd(this._handle, onlineHandle, signedPsbt, !!skipSync))
-  }
-
-  send (online, recipientMap, donation, feeRate, minConfirmations, expirationTimestampOpt, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.send(this._handle, onlineHandle, toFFIString(recipientMap), !!donation,
-      toFFIString(feeRate), toFFIString(minConfirmations), toFFIString(expirationTimestampOpt), !!skipSync))
-  }
-
-  sendBegin (online, recipientMap, donation, feeRate, minConfirmations, expirationTimestampOpt, dryRun) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return binding.sendBegin(this._handle, onlineHandle, toFFIString(recipientMap), !!donation,
-      toFFIString(feeRate), toFFIString(minConfirmations), toFFIString(expirationTimestampOpt), !!dryRun)  // returns raw PSBT string
-  }
-
-  sendEnd (online, signedPsbt, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.sendEnd(this._handle, onlineHandle, signedPsbt, !!skipSync))
-  }
-
-  sendBtc (online, address, amount, feeRate, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.sendBtc(this._handle, onlineHandle, address, toFFIString(amount),
-      toFFIString(feeRate), !!skipSync))
-  }
-
-  sendBtcBegin (online, address, amount, feeRate, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return binding.sendBtcBegin(this._handle, onlineHandle, address, toFFIString(amount),
-      toFFIString(feeRate), !!skipSync)
-  }
-
-  sendBtcEnd (online, signedPsbt, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.sendBtcEnd(this._handle, onlineHandle, signedPsbt, !!skipSync))
-  }
-
-  blindReceive (assetIdOpt, assignment, durationSecondsOpt, transportEndpoints, minConfirmations) {
-    return parseResult(binding.blindReceive(this._handle, assetIdOpt || null, toFFIString(assignment),
-      toFFIString(durationSecondsOpt), toFFIString(transportEndpoints), toFFIString(minConfirmations)))
-  }
-
-  witnessReceive (assetIdOpt, assignment, durationSecondsOpt, transportEndpoints, minConfirmations) {
-    return parseResult(binding.witnessReceive(this._handle, assetIdOpt || null, toFFIString(assignment),
-      toFFIString(durationSecondsOpt), toFFIString(transportEndpoints), toFFIString(minConfirmations)))
-  }
-
-  issueAssetNia (ticker, name, precision, amounts) {
-    return parseResult(binding.issueAssetNia(this._handle, ticker, name, toFFIString(precision), toFFIString(amounts)))
-  }
-
-  // SWIG-compatible uppercase aliases (rgb-lib-client.ts uses these)
-  issueAssetNIA (ticker, name, precision, amounts) {
-    return this.issueAssetNia(ticker, name, precision, amounts)
-  }
-
-  issueAssetCfa (name, detailsOpt, precision, amounts, filePathOpt) {
-    return parseResult(binding.issueAssetCfa(this._handle, name, detailsOpt || null,
-      toFFIString(precision), toFFIString(amounts), filePathOpt || null))
-  }
-
-  issueAssetCFA (name, detailsOpt, precision, amounts, filePathOpt) {
-    return this.issueAssetCfa(name, detailsOpt, precision, amounts, filePathOpt)
-  }
-
-  issueAssetIfa (ticker, name, precision, amounts, inflationAmounts, rejectListUrlOpt) {
-    return parseResult(binding.issueAssetIfa(this._handle, ticker, name, toFFIString(precision), toFFIString(amounts),
-      toFFIString(inflationAmounts), rejectListUrlOpt || null))
-  }
-
-  issueAssetUda (ticker, name, detailsOpt, precision, mediaFilePathOpt, attachmentsFilePaths) {
-    return parseResult(binding.issueAssetUda(this._handle, ticker, name, detailsOpt || null,
-      toFFIString(precision), mediaFilePathOpt || null, toFFIString(attachmentsFilePaths)))
-  }
-
-  issueAssetUDA (ticker, name, detailsOpt, precision, mediaFilePathOpt, attachmentsFilePaths) {
-    return this.issueAssetUda(ticker, name, detailsOpt, precision, mediaFilePathOpt, attachmentsFilePaths)
-  }
-
-  inflate (online, assetId, inflationAmounts, feeRate, minConfirmations) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.inflate(this._handle, onlineHandle, assetId, toFFIString(inflationAmounts),
-      toFFIString(feeRate), toFFIString(minConfirmations)))
-  }
-
-  inflateBegin (online, assetId, inflationAmounts, feeRate, minConfirmations, dryRun) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.inflateBegin(this._handle, onlineHandle, assetId, toFFIString(inflationAmounts),
-      toFFIString(feeRate), toFFIString(minConfirmations), !!dryRun))
-  }
-
-  inflateEnd (online, signedPsbt) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.inflateEnd(this._handle, onlineHandle, signedPsbt))
-  }
-
-  drainToBegin (online, address, destroyAssets, feeRate) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return binding.drainToBegin(this._handle, onlineHandle, address, !!destroyAssets, toFFIString(feeRate))
-  }
-
-  drainToEnd (online, signedPsbt) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.drainToEnd(this._handle, onlineHandle, signedPsbt))
-  }
-
-  signPsbt (unsignedPsbt) {
-    return binding.signPsbt(this._handle, unsignedPsbt)  // returns raw PSBT string, no parse
-  }
-
-  finalizePsbt (signedPsbt) {
-    return binding.finalizePsbt(this._handle, signedPsbt)  // returns raw PSBT string, no parse
-  }
-
-  backup (backupPath, password) {
-    return binding.backup(this._handle, backupPath, password)
-  }
-
-  backupInfo () {
-    return parseResult(binding.backupInfo(this._handle))
-  }
-
-  // ───── v0.3.0-beta.15 additions ─────
-
-  getAssetMetadata (assetId) {
-    return parseResult(binding.getAssetMetadata(this._handle, assetId))
-  }
-
-  deleteTransfers (batchTransferIdxOpt, noAssetOnly) {
-    return parseResult(binding.deleteTransfers(this._handle, toFFIString(batchTransferIdxOpt), !!noAssetOnly))
-  }
-
-  failTransfers (online, batchTransferIdxOpt, noAssetOnly, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.failTransfers(this._handle, onlineHandle, toFFIString(batchTransferIdxOpt), !!noAssetOnly, !!skipSync))
-  }
-
-  rotateColoredAddress () {
-    return parseResult(binding.rotateColoredAddress(this._handle))
-  }
-
-  rotateVanillaAddress () {
-    return parseResult(binding.rotateVanillaAddress(this._handle))
-  }
-
-  // VSS backup methods
-  configureVssBackup (configJson) {
-    return parseResult(binding.configureVssBackup(this._handle, toFFIString(configJson)))
-  }
-
-  disableVssAutoBackup () {
-    return parseResult(binding.disableVssAutoBackup(this._handle))
-  }
-
-  vssBackup (vssClient) {
-    const clientHandle = vssClient instanceof VssBackupClient ? vssClient._handle : vssClient
-    return parseResult(binding.vssBackup(this._handle, clientHandle))
-  }
-
-  vssBackupInfo (vssClient) {
-    const clientHandle = vssClient instanceof VssBackupClient ? vssClient._handle : vssClient
-    return parseResult(binding.vssBackupInfo(this._handle, clientHandle))
-  }
-
+  /** Frees the native wallet. The object cannot be used afterwards. */
   drop () {
     if (this._handle) {
       binding.freeWallet(this._handle)
       this._handle = null
     }
   }
-}
 
-// ============================================================================
-// VssBackupClient (v0.3.0-beta.15)
-// ============================================================================
+  // ── Online session ────────────────────────────────────────────────────────
 
-class VssBackupClient {
-  constructor (handle) {
-    this._handle = handle
+  /**
+   * @param {object|string} onlineOptions OnlineOptions (indexerConfig,
+   *   skipConsistencyCheck, vanillaSyncLookback,
+   *   failedWitnessReceiveGraceSecs, proxyAuthKeys, evmChains)
+   * @returns {Online}
+   */
+  goOnline (onlineOptions) {
+    return new Online(binding.goOnline(this._h, json(onlineOptions)))
   }
 
-  static create (configJson) {
-    const handle = binding.newVssBackupClient(toFFIString(configJson))
-    return new VssBackupClient(handle)
+  // ── Queries ───────────────────────────────────────────────────────────────
+
+  getAddress () {
+    return binding.getAddress(this._h)
   }
 
-  encryptionEnabled () {
-    return parseResult(binding.vssBackupClientEncryptionEnabled(this._handle))
+  getAssetBalance (assetId) {
+    return parse(binding.getAssetBalance(this._h, str(assetId)))
   }
 
-  deleteBackup () {
-    return parseResult(binding.vssDeleteBackup(this._handle))
+  getAssetMetadata (assetId) {
+    return parse(binding.getAssetMetadata(this._h, str(assetId)))
   }
 
-  drop () {
-    if (this._handle) {
-      binding.freeVssBackupClient(this._handle)
-      this._handle = null
+  /** `online` may be null to read the cached balance. */
+  getBtcBalance (onlineSession, skipSync) {
+    return parse(binding.getBtcBalance(this._h, online(onlineSession), bool(skipSync)))
+  }
+
+  getFeeEstimation (onlineSession, blocks) {
+    return parse(binding.getFeeEstimation(this._h, online(onlineSession), num(blocks)))
+  }
+
+  getReceivedMint (recipientId) {
+    return parse(binding.getReceivedMint(this._h, str(recipientId)))
+  }
+
+  /** @param {string[]} [filterAssetSchemas] empty for all schemas */
+  listAssets (filterAssetSchemas = []) {
+    return parse(binding.listAssets(this._h, json(filterAssetSchemas)))
+  }
+
+  /**
+   * @param {'AnyOrNone'|'None'|{Id: string}} [assetFilter]
+   * @param {'All'|{Txid: string}|{BatchTransfer: number}} [scope] all if omitted
+   */
+  listTransfers (assetFilter = 'AnyOrNone', scope = null) {
+    return parse(binding.listTransfers(this._h, jsonValue(assetFilter), jsonValue(scope)))
+  }
+
+  listTransactions (onlineSession, skipSync) {
+    return parse(binding.listTransactions(this._h, online(onlineSession), bool(skipSync)))
+  }
+
+  listUnspents (onlineSession, settledOnly, skipSync) {
+    return parse(binding.listUnspents(this._h, online(onlineSession), bool(settledOnly), bool(skipSync)))
+  }
+
+  /** @param {object|string} options SyncOptions ({ keychain, strategy }) */
+  sync (onlineSession, options) {
+    return binding.sync(this._h, online(onlineSession), json(options))
+  }
+
+  /** @param {object[]} [filter] RefreshFilter list, empty for all */
+  refresh (onlineSession, assetId = null, filter = [], skipSync = false) {
+    return parse(binding.refresh(this._h, online(onlineSession), str(assetId), json(filter), bool(skipSync)))
+  }
+
+  deleteTransfers (batchTransferIdx = null, noAssetOnly = false) {
+    return parse(binding.deleteTransfers(this._h, json(batchTransferIdx), bool(noAssetOnly)))
+  }
+
+  failTransfers (onlineSession, batchTransferIdx = null, noAssetOnly = false, skipSync = false) {
+    return parse(binding.failTransfers(this._h, online(onlineSession), json(batchTransferIdx),
+      bool(noAssetOnly), bool(skipSync)))
+  }
+
+  // ── UTXOs ─────────────────────────────────────────────────────────────────
+
+  createUtxos (onlineSession, upTo, num_, size, feeRate, skipSync) {
+    return parse(binding.createUtxos(this._h, online(onlineSession), bool(upTo), json(num_),
+      json(size), num(feeRate), bool(skipSync)))
+  }
+
+  /** @returns {string} unsigned PSBT */
+  createUtxosBegin (onlineSession, upTo, num_, size, feeRate, skipSync, dryRun) {
+    return binding.createUtxosBegin(this._h, online(onlineSession), bool(upTo), json(num_),
+      json(size), num(feeRate), bool(skipSync), bool(dryRun))
+  }
+
+  createUtxosEnd (onlineSession, signedPsbt) {
+    return parse(binding.createUtxosEnd(this._h, online(onlineSession), str(signedPsbt)))
+  }
+
+  /** @returns {string} unsigned PSBT */
+  drainToBegin (onlineSession, address, feeRate, dryRun) {
+    return binding.drainToBegin(this._h, online(onlineSession), str(address), num(feeRate), bool(dryRun))
+  }
+
+  /** @returns {string} txid */
+  drainToEnd (onlineSession, signedPsbt) {
+    return binding.drainToEnd(this._h, online(onlineSession), str(signedPsbt))
+  }
+
+  // ── Send ──────────────────────────────────────────────────────────────────
+
+  /** @param {object|string} recipientMap { [assetId]: Recipient[] } */
+  send (onlineSession, recipientMap, donation, feeRate, minConfirmations, expirationTimestamp,
+    senderTransportEndpoint = null) {
+    return parse(binding.send(this._h, online(onlineSession), json(recipientMap), bool(donation),
+      num(feeRate), num(minConfirmations), num(expirationTimestamp), str(senderTransportEndpoint)))
+  }
+
+  sendBegin (onlineSession, recipientMap, donation, feeRate, minConfirmations, expirationTimestamp,
+    senderTransportEndpoint = null, dryRun = false) {
+    return parse(binding.sendBegin(this._h, online(onlineSession), json(recipientMap), bool(donation),
+      num(feeRate), num(minConfirmations), num(expirationTimestamp), str(senderTransportEndpoint),
+      bool(dryRun)))
+  }
+
+  sendEnd (onlineSession, signedPsbt) {
+    return parse(binding.sendEnd(this._h, online(onlineSession), str(signedPsbt)))
+  }
+
+  /** @returns {string} txid */
+  sendBtc (onlineSession, address, amount, feeRate, skipSync) {
+    return binding.sendBtc(this._h, online(onlineSession), str(address), num(amount), num(feeRate), bool(skipSync))
+  }
+
+  /** @returns {string} unsigned PSBT */
+  sendBtcBegin (onlineSession, address, amount, feeRate, skipSync, dryRun) {
+    return binding.sendBtcBegin(this._h, online(onlineSession), str(address), num(amount), num(feeRate),
+      bool(skipSync), bool(dryRun))
+  }
+
+  /** @returns {string} txid */
+  sendBtcEnd (onlineSession, signedPsbt) {
+    return binding.sendBtcEnd(this._h, online(onlineSession), str(signedPsbt))
+  }
+
+  // ── Receive ───────────────────────────────────────────────────────────────
+
+  /**
+   * @param assignment e.g. { Fungible: 100 }, 'Any', 'NonFungible'
+   * @param receiveAmountPolicy 'Whatever' | 'Exact' | 'AtLeast'
+   * @param {string[]} transportEndpoints
+   */
+  blindReceive (onlineSession, assetId, assignment, receiveAmountPolicy, expirationTimestamp,
+    transportEndpoints, minConfirmations, encryption = null, quota = null) {
+    return parse(binding.blindReceive(this._h, online(onlineSession), str(assetId), jsonValue(assignment),
+      jsonValue(receiveAmountPolicy), num(expirationTimestamp), json(transportEndpoints),
+      num(minConfirmations), jsonValue(encryption), json(quota)))
+  }
+
+  witnessReceive (onlineSession, assetId, assignment, receiveAmountPolicy, expirationTimestamp,
+    transportEndpoints, minConfirmations, encryption = null, quota = null, address = null) {
+    return parse(binding.witnessReceive(this._h, online(onlineSession), str(assetId), jsonValue(assignment),
+      jsonValue(receiveAmountPolicy), num(expirationTimestamp), json(transportEndpoints),
+      num(minConfirmations), jsonValue(encryption), json(quota), str(address)))
+  }
+
+  // ── Issuance ──────────────────────────────────────────────────────────────
+
+  issueAssetNia (ticker, name, precision, amounts) {
+    return parse(binding.issueAssetNia(this._h, str(ticker), str(name), num(precision), nums(amounts)))
+  }
+
+  issueAssetCfa (name, details, precision, amounts, filePath = null) {
+    return parse(binding.issueAssetCfa(this._h, str(name), str(details), num(precision), nums(amounts),
+      str(filePath)))
+  }
+
+  issueAssetUda (ticker, name, details, precision, mediaFilePath = null, attachmentsFilePaths = []) {
+    return parse(binding.issueAssetUda(this._h, str(ticker), str(name), str(details), num(precision),
+      str(mediaFilePath), json(attachmentsFilePaths)))
+  }
+
+  issueAssetIfa (ticker, name, precision, amounts, inflationAmounts, rejectListUrl = null,
+    linkRight = false, linkedFromContract = null, skipContractChecks = false) {
+    return parse(binding.issueAssetIfa(this._h, str(ticker), str(name), num(precision), nums(amounts),
+      nums(inflationAmounts), str(rejectListUrl), bool(linkRight), str(linkedFromContract),
+      bool(skipContractChecks)))
+  }
+
+  issueAssetBfa (ticker, name, precision, mintRights, chainId, contractAddress,
+    rejectListAddress = null, linkRight = false, linkedFromContract = null, skipContractChecks = false) {
+    return parse(binding.issueAssetBfa(this._h, str(ticker), str(name), num(precision), num(mintRights),
+      num(chainId), str(contractAddress), str(rejectListAddress), bool(linkRight),
+      str(linkedFromContract), bool(skipContractChecks)))
+  }
+
+  // ── Inflation, burn, mint, link ───────────────────────────────────────────
+
+  inflate (onlineSession, assetId, inflationAmounts, feeRate, minConfirmations) {
+    return parse(binding.inflate(this._h, online(onlineSession), str(assetId), nums(inflationAmounts),
+      num(feeRate), num(minConfirmations)))
+  }
+
+  inflateBegin (onlineSession, assetId, inflationAmounts, feeRate, minConfirmations, dryRun = false) {
+    return parse(binding.inflateBegin(this._h, online(onlineSession), str(assetId), nums(inflationAmounts),
+      num(feeRate), num(minConfirmations), bool(dryRun)))
+  }
+
+  inflateEnd (onlineSession, signedPsbt) {
+    return parse(binding.inflateEnd(this._h, online(onlineSession), str(signedPsbt)))
+  }
+
+  burn (onlineSession, assetId, amount, burnReason, feeRate, minConfirmations) {
+    return parse(binding.burn(this._h, online(onlineSession), str(assetId), num(amount), str(burnReason),
+      num(feeRate), num(minConfirmations)))
+  }
+
+  burnBegin (onlineSession, assetId, amount, burnReason, feeRate, minConfirmations, dryRun = false) {
+    return parse(binding.burnBegin(this._h, online(onlineSession), str(assetId), num(amount),
+      str(burnReason), num(feeRate), num(minConfirmations), bool(dryRun)))
+  }
+
+  burnEnd (onlineSession, signedPsbt) {
+    return parse(binding.burnEnd(this._h, online(onlineSession), str(signedPsbt)))
+  }
+
+  /**
+   * @param {object|string} recipient mint Recipient
+   * @param {string} senderTransportEndpoint required by the C FFI
+   */
+  mintBegin (onlineSession, assetId, recipient, beforeBlock, feeRate, minConfirmations,
+    senderTransportEndpoint) {
+    if (typeof senderTransportEndpoint !== 'string' || senderTransportEndpoint === '') {
+      throw new TypeError('mintBegin requires senderTransportEndpoint')
     }
+    return parse(binding.mintBegin(this._h, online(onlineSession), str(assetId), json(recipient),
+      num(beforeBlock), num(feeRate), num(minConfirmations), str(senderTransportEndpoint)))
+  }
+
+  mintEnd (onlineSession, signedPsbt) {
+    return parse(binding.mintEnd(this._h, online(onlineSession), str(signedPsbt)))
+  }
+
+  link (onlineSession, assetId, linkedToContract, feeRate, minConfirmations, skipContractChecks = false) {
+    return parse(binding.link(this._h, online(onlineSession), str(assetId), str(linkedToContract),
+      num(feeRate), num(minConfirmations), bool(skipContractChecks)))
+  }
+
+  linkBegin (onlineSession, assetId, linkedToContract, feeRate, minConfirmations,
+    skipContractChecks = false, dryRun = false) {
+    return parse(binding.linkBegin(this._h, online(onlineSession), str(assetId), str(linkedToContract),
+      num(feeRate), num(minConfirmations), bool(skipContractChecks), bool(dryRun)))
+  }
+
+  linkEnd (onlineSession, signedPsbt) {
+    return parse(binding.linkEnd(this._h, online(onlineSession), str(signedPsbt)))
+  }
+
+  // ── PSBT ──────────────────────────────────────────────────────────────────
+
+  /** Signs with the wallet's mnemonic. @returns {string} signed PSBT */
+  signPsbt (unsignedPsbt) {
+    return binding.signPsbt(this._h, str(unsignedPsbt))
+  }
+
+  /** @returns {string} finalized PSBT */
+  finalizePsbt (signedPsbt) {
+    return binding.finalizePsbt(this._h, str(signedPsbt))
+  }
+
+  // ── Backup and contracts ──────────────────────────────────────────────────
+
+  backup (backupPath, password) {
+    return binding.backup(this._h, str(backupPath), str(password))
+  }
+
+  backupInfo () {
+    return parse(binding.backupInfo(this._h))
+  }
+
+  /** @param {string[]} [mediaFilePaths] */
+  importContract (contractPath, mediaFilePaths = []) {
+    return binding.importContract(this._h, str(contractPath), json(mediaFilePaths))
+  }
+
+  /** @returns {string} path of the exported contract */
+  exportContract (assetId, destinationDir) {
+    return binding.exportContract(this._h, str(assetId), str(destinationDir))
   }
 }
 
+Wallet._fromHandle = Symbol('Wallet.fromHandle')
+
 // ============================================================================
-// Module exports (matching @utexo/rgb-lib SWIG surface)
+// Module exports
 // ============================================================================
 
 module.exports = {
-  // Classes
   Wallet,
-  WalletData,
   Online,
-  Invoice,
-  VssBackupClient,
 
-  // Enums
   DatabaseType,
   AssetSchema,
   BitcoinNetwork,
+  WitnessVersion,
 
-  // Global functions
-  generateKeys (network) {
-    return parseResult(binding.generateKeys(network))
+  generateKeys (bitcoinNetwork, witnessVersion = WitnessVersion.Taproot) {
+    return parse(binding.generateKeys(str(bitcoinNetwork), str(witnessVersion)))
   },
-  restoreKeys (network, mnemonic) {
-    return parseResult(binding.restoreKeys(network, mnemonic))
+
+  restoreKeys (bitcoinNetwork, mnemonic, witnessVersion = WitnessVersion.Taproot) {
+    return parse(binding.restoreKeys(str(bitcoinNetwork), str(mnemonic), str(witnessVersion)))
   },
+
   restoreBackup (backupPath, password, targetDir) {
-    return binding.restoreBackup(backupPath, password, targetDir)
-  },
-  dropOnline (online) {
-    if (online instanceof Online) {
-      online.drop()
-    } else if (online) {
-      binding.freeOnline(online)
-    }
+    return binding.restoreBackup(str(backupPath), str(password), str(targetDir))
   },
 
-  // v0.3.0-beta.15+ additions — global functions
-  validateConsignment (filePath, indexerUrl, bitcoinNetwork) {
-    return parseResult(binding.validateConsignment(filePath, indexerUrl, bitcoinNetwork))
+  invoiceData (invoice) {
+    return parse(binding.invoiceData(str(invoice)))
   },
-  validateConsignmentOffchain (filePath, txid, indexerUrl, bitcoinNetwork) {
-    return parseResult(binding.validateConsignmentOffchain(filePath, txid, indexerUrl, bitcoinNetwork))
+
+  /** @param {object|string|null} bitcoindAuth only for a bitcoind indexer */
+  checkIndexerUrl (indexerUrl, bitcoindAuth, bitcoinNetwork) {
+    return parse(binding.checkIndexerUrl(str(indexerUrl), json(bitcoindAuth), str(bitcoinNetwork)))
   },
-  restoreFromVss (configJson, targetDir) {
-    return parseResult(binding.restoreFromVss(toFFIString(configJson), targetDir))
+
+  inspectConsignment (consignmentPath, bundleFilter) {
+    return parse(binding.inspectConsignment(str(consignmentPath), jsonValue(bundleFilter)))
+  },
+
+  inspectFascia (psbt, fasciaPath, entropy, maxFasciaSize, maxBundles, bitcoinNetwork) {
+    return parse(binding.inspectFascia(str(psbt), str(fasciaPath), json(entropy), num(maxFasciaSize),
+      num(maxBundles), str(bitcoinNetwork)))
+  },
+
+  validateConsignment (consignmentPath, indexerConfig, evmRpcUrls, minConfirmations, options) {
+    return parse(binding.validateConsignment(str(consignmentPath), json(indexerConfig), json(evmRpcUrls),
+      json(minConfirmations), json(options)))
   }
 }

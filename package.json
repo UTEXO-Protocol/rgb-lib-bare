@@ -1,9 +1,15 @@
 {
   "name": "@utexo/rgb-lib-bare",
-  "version": "0.3.0-beta.17",
-  "description": "Bare native addon wrapping rgb-lib C FFI for use in bare worklets",
+  "version": "0.4.0-beta.0",
+  "description": "Bare native addon wrapping the rgb-lib C FFI (BTC and RGB wallet) for Bare worklets",
   "main": "index.js",
   "addon": true,
+  "keywords": [
+    "rgb",
+    "bitcoin",
+    "bare",
+    "wdk"
+  ],
   "license": "MIT",
   "author": "UTEXO",
   "repository": {
