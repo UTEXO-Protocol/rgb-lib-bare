@@ -1,44 +1,267 @@
 /**
- * @utexo/rgb-lib-bare - JavaScript wrapper providing the same API as @utexo/rgb-lib (SWIG)
+ * @utexo/rgb-lib-bare - JavaScript API over the rgb-lib C FFI
+ * (https://github.com/UTEXO-Protocol/rgb-lib, bindings/c-ffi).
  *
- * This module wraps the bare native addon binding to present the same
- * class-based interface that rgb-lib-client.ts expects.
+ * The API follows the one of the official Node.js bindings
+ * (https://github.com/RGB-Tools/rgb-lib-nodejs), extended to the current C FFI:
+ *   - integers are BigInt, both as arguments and in the results (except for
+ *     the bytes of byte arrays, which stay numbers); passing a number where an
+ *     integer is expected throws
+ *   - every argument is checked against its type before calling the C FFI, and
+ *     every argument must be given: pass null for an optional one
+ *   - `online` is the plain object returned by goOnline, `{ id }`
+ *   - methods take their arguments in the order of the C FFI (`online` first
+ *     where the operation needs one)
+ * Results the C FFI returns as JSON are parsed; PSBTs, addresses, txids and
+ * paths are returned as strings.
  */
 
 const binding = require('./binding')
 
-/**
- * Parse JSON result from C FFI. Returns raw value if not valid JSON.
- */
-function parseResult (raw) {
-  if (typeof raw !== 'string') return raw
-  try { return JSON.parse(raw) } catch { return raw }
+// ============================================================================
+// Integers
+// ============================================================================
+
+// integers are BigInt, both as arguments and in the results
+const integerRanges = {
+  u8: [0n, 255n],
+  u16: [0n, 65535n],
+  u32: [0n, 4294967295n],
+  u64: [0n, 18446744073709551615n],
+  i8: [-128n, 127n],
+  i16: [-32768n, 32767n],
+  i32: [-2147483648n, 2147483647n],
+  i64: [-9223372036854775808n, 9223372036854775807n]
 }
 
-/**
- * Ensure a value is a string for C FFI. Arrays/objects → JSON.stringify,
- * numbers → String(), null/undefined → null (C FFI handles NULL).
- */
-function toFFIString (val) {
-  if (val === null || val === undefined) return null
-  if (typeof val === 'string') return val
-  if (typeof val === 'number' || typeof val === 'bigint') return String(val)
-  // Arrays, objects → JSON string
-  return JSON.stringify(val)
+function isIntegerType (type) {
+  return type in integerRanges
+}
+
+function fitsIntegerType (value, type) {
+  const [min, max] = integerRanges[type]
+  return typeof value === 'bigint' && value >= min && value <= max
+}
+
+function checkInteger (value, type, name) {
+  if (!fitsIntegerType(value, type)) {
+    throw new TypeError(`${name} must be a BigInt in the ${type} range`)
+  }
 }
 
 // ============================================================================
-// Enums (matching SWIG exports)
+// Validation
 // ============================================================================
 
-const DatabaseType = Object.freeze({
-  Sqlite: 'Sqlite'
-})
+function trueTypeOf (obj) {
+  return Object.prototype.toString.call(obj).slice(8, -1).toLowerCase()
+}
+
+function validateArrayElements (array, expectedElementType, name) {
+  array.forEach((item, index) => {
+    if (isIntegerType(expectedElementType)) {
+      checkInteger(item, expectedElementType, `${name}[${index}]`)
+      return
+    }
+    const actualType = trueTypeOf(item)
+    if (actualType !== expectedElementType) {
+      throw new TypeError(`${name}[${index}] must be of type ${expectedElementType}, but got ${actualType}`)
+    }
+  })
+}
+
+// `expectedTypes` maps each name to a type: an integer type (u8 ... i64),
+// string, boolean, object, array[<type>], or a union of plain types (string|object);
+// a trailing `?` also allows null
+function validateTypes (values, expectedTypes) {
+  Object.keys(expectedTypes).forEach((key) => {
+    if (!(key in values) || values[key] === undefined) {
+      throw new TypeError(`${key} must be defined`)
+    }
+    const type = expectedTypes[key]
+    const isOptional = type.endsWith('?')
+    const val = values[key]
+    const baseType = isOptional ? type.slice(0, -1) : type
+
+    if (isOptional && val === null) return
+
+    if (isIntegerType(baseType)) {
+      if (!fitsIntegerType(val, baseType)) {
+        throw new TypeError(`${key} must be a BigInt in the ${baseType} range${isOptional ? ' or null' : ''}`)
+      }
+      return
+    }
+
+    const actualType = trueTypeOf(val)
+    if (baseType.includes('|')) {
+      if (!baseType.split('|').includes(actualType)) {
+        throw new TypeError(`${key} type must be ${baseType.split('|').join(' or ')}${isOptional ? ' or null' : ''}`)
+      }
+      return
+    }
+    const arrayMatch = baseType.match(/^array\[(.*)\]$/)
+    if (arrayMatch) {
+      if (actualType !== 'array') {
+        throw new TypeError(`${key} must be an array${isOptional ? ' or null' : ''}`)
+      }
+      validateArrayElements(val, arrayMatch[1], key)
+    } else if (actualType !== baseType) {
+      throw new TypeError(`${key} type must be ${baseType}${isOptional ? ' or null' : ''}`)
+    }
+  })
+}
+
+function validateEnumValues (object, enumValidValues) {
+  Object.keys(enumValidValues).forEach((key) => {
+    const value = object[key]
+    if (value === null || value === undefined) return
+    const allowedValues = Object.values(enumValidValues[key])
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => {
+        if (!allowedValues.includes(item)) {
+          throw new TypeError(`${key}[${index}] is invalid. Expected one of: ${allowedValues.join(', ')}`)
+        }
+      })
+    } else if (!allowedValues.includes(value)) {
+      throw new TypeError(`${key} is invalid. Expected one of: ${allowedValues.join(', ')}`)
+    }
+  })
+}
+
+// an assignment is either the name of a variant without value or an object with
+// a single variant holding a u64 value
+function validateAssignment (assignment, name) {
+  if (typeof assignment === 'string') {
+    if (!['NonFungible', 'LinkRight', 'MintRight', 'Any'].includes(assignment)) {
+      throw new TypeError(`${name} must be NonFungible, LinkRight, MintRight or Any if a string`)
+    }
+    return
+  }
+  if (trueTypeOf(assignment) !== 'object') {
+    throw new TypeError(`${name} must be a string or an object`)
+  }
+  const variants = Object.keys(assignment)
+  if (variants.length !== 1 || !['Fungible', 'InflationRight'].includes(variants[0])) {
+    throw new TypeError(`${name} must have a single Fungible or InflationRight key`)
+  }
+  checkInteger(assignment[variants[0]], 'u64', `${name}.${variants[0]}`)
+}
+
+// check the assignment and the integers of a recipient
+function validateRecipient (recipient, name) {
+  if (trueTypeOf(recipient) !== 'object') {
+    throw new TypeError(`${name} must be an object`)
+  }
+  validateAssignment(recipient.assignment, `${name}.assignment`)
+  const expiration = recipient.expirationTimestamp
+  if (expiration !== null && expiration !== undefined) {
+    checkInteger(expiration, 'u64', `${name}.expirationTimestamp`)
+  }
+  const witnessData = recipient.witnessData
+  if (witnessData === null || witnessData === undefined) {
+    return
+  }
+  checkInteger(witnessData.amountSat, 'u64', `${name}.witnessData.amountSat`)
+  const blinding = witnessData.blinding
+  if (blinding !== null && blinding !== undefined) {
+    checkInteger(blinding, 'u64', `${name}.witnessData.blinding`)
+  }
+}
+
+function validateRecipientMap (recipientMap) {
+  Object.entries(recipientMap).forEach(([assetId, recipients]) => {
+    if (!Array.isArray(recipients)) {
+      throw new TypeError(`recipientMap.${assetId} must be an array`)
+    }
+    recipients.forEach((recipient, index) => {
+      validateRecipient(recipient, `recipientMap.${assetId}[${index}]`)
+    })
+  })
+}
+
+function validateOnline (online, name = 'online') {
+  if (trueTypeOf(online) !== 'object') {
+    throw new TypeError(`${name} must be the object returned by goOnline`)
+  }
+  checkInteger(online.id, 'u64', `${name}.id`)
+}
+
+function validateOptionalOnline (online) {
+  if (online !== null) validateOnline(online)
+}
+
+// ============================================================================
+// Serialization
+// ============================================================================
+
+// whether a value of a result is a byte array: the data of an embedded media
+// or the proof of a proof of reserves
+function isByteArray (key, value, holder) {
+  return Array.isArray(value) &&
+    ((key === 'data' && 'mime' in holder) || (key === 'proof' && 'utxo' in holder))
+}
+
+// parse a JSON result, returning all the integers as BigInt, except for the
+// bytes of byte arrays, which stay numbers
+function parseJson (raw) {
+  if (raw === null || raw === undefined) return null
+  return JSON.parse(raw, function (key, value, context) {
+    if (typeof value === 'number' && /^-?\d+$/.test(context.source)) {
+      return BigInt(context.source)
+    }
+    if (isByteArray(key, value, this)) {
+      return value.map(Number)
+    }
+    return value
+  })
+}
+
+// serialize to JSON, writing BigInt values as numbers
+function stringifyJson (value) {
+  return JSON.stringify(value, (key, val) =>
+    typeof val === 'bigint' ? JSON.rawJSON(val.toString()) : val)
+}
+
+// serialize to JSON, null staying null (an absent optional argument)
+function stringifyOptionalJson (value) {
+  return value === null ? null : stringifyJson(value)
+}
+
+// integers are passed to the C FFI as strings
+function serializeInteger (value) {
+  return value === null || value === undefined ? null : value.toString()
+}
+
+// lists of integers are passed to the C FFI as JSON arrays of strings
+function serializeIntegers (values) {
+  return stringifyJson(values.map(serializeInteger))
+}
+
+function parseOnline (raw) {
+  const online = parseJson(raw)
+  if (typeof online?.id !== 'bigint') {
+    throw new Error('Invalid online object')
+  }
+  return { id: online.id }
+}
+
+function serializeOnline (online) {
+  if (online === null || online === undefined) {
+    return null
+  }
+  return `{"id":${online.id}}`
+}
+
+// ============================================================================
+// Enums
+// ============================================================================
 
 const AssetSchema = Object.freeze({
   Nia: 'Nia',
+  Uda: 'Uda',
   Cfa: 'Cfa',
-  Uda: 'Uda'
+  Ifa: 'Ifa',
+  Bfa: 'Bfa'
 })
 
 const BitcoinNetwork = Object.freeze({
@@ -46,70 +269,75 @@ const BitcoinNetwork = Object.freeze({
   Testnet: 'Testnet',
   Testnet4: 'Testnet4',
   Signet: 'Signet',
+  SignetCustom: 'SignetCustom',
   Regtest: 'Regtest'
 })
 
+const DatabaseType = Object.freeze({
+  Sqlite: 'Sqlite'
+})
+
+const Encryption = Object.freeze({
+  Required: 'Required',
+  Unsupported: 'Unsupported',
+  Optional: 'Optional'
+})
+
+const ReceiveAmountPolicy = Object.freeze({
+  Whatever: 'Whatever',
+  Exact: 'Exact',
+  AtLeast: 'AtLeast'
+})
+
+const SyncKeychain = Object.freeze({
+  Colored: 'Colored'
+})
+
+const SyncStrategy = Object.freeze({
+  FullScan: 'FullScan',
+  FullSync: 'FullSync',
+  FastSync: 'FastSync'
+})
+
+const WitnessVersion = Object.freeze({
+  SegWitV0: 'SegWitV0',
+  Taproot: 'Taproot'
+})
+
 // ============================================================================
-// WalletData
+// Data objects
 // ============================================================================
+
+class SinglesigKeys {
+  constructor (singlesigKeys) {
+    validateTypes(singlesigKeys, {
+      accountXpubVanilla: 'string',
+      accountXpubColored: 'string',
+      vanillaKeychain: 'u8?',
+      masterFingerprint: 'string',
+      mnemonic: 'string?',
+      witnessVersion: 'string'
+    })
+    validateEnumValues(singlesigKeys, { witnessVersion: WitnessVersion })
+    return singlesigKeys
+  }
+}
 
 class WalletData {
-  constructor (data) {
-    if (typeof data === 'string') {
-      this._json = data
-    } else {
-      this._json = JSON.stringify(data)
-    }
-  }
-
-  toString () {
-    return this._json
-  }
-}
-
-// ============================================================================
-// Online handle wrapper
-// ============================================================================
-
-class Online {
-  constructor (handle) {
-    this._handle = handle
-  }
-
-  drop () {
-    if (this._handle) {
-      binding.freeOnline(this._handle)
-      this._handle = null
-    }
-  }
-}
-
-// ============================================================================
-// Invoice
-// ============================================================================
-
-class Invoice {
-  constructor (invoiceString) {
-    this._handle = binding.invoiceNew(invoiceString)
-  }
-
-  invoiceData () {
-    return binding.invoiceData(this._handle)
-  }
-
-  invoiceString () {
-    return binding.invoiceString(this._handle)
-  }
-
-  toString () {
-    return this.invoiceString()
-  }
-
-  drop () {
-    if (this._handle) {
-      binding.freeInvoice(this._handle)
-      this._handle = null
-    }
+  constructor (walletData) {
+    validateTypes(walletData, {
+      dataDir: 'string',
+      bitcoinNetwork: 'string',
+      databaseType: 'string',
+      maxAllocationsPerUtxo: 'u32',
+      supportedSchemas: 'array[string]'
+    })
+    validateEnumValues(walletData, {
+      bitcoinNetwork: BitcoinNetwork,
+      databaseType: DatabaseType,
+      supportedSchemas: AssetSchema
+    })
+    return walletData
   }
 }
 
@@ -117,373 +345,650 @@ class Invoice {
 // Wallet
 // ============================================================================
 
-// rgb-lib dev branch split the old WalletData into (walletData, keys).
-// These are the fields that belong to SinglesigKeys in the new API.
-const KEY_FIELDS = [
-  'accountXpubVanilla',
-  'accountXpubColored',
-  'vanillaKeychain',
-  'masterFingerprint',
-  'mnemonic',
-  // snake_case fallback (some callers pass this)
-  'account_xpub_vanilla',
-  'account_xpub_colored',
-  'vanilla_keychain',
-  'master_fingerprint'
-]
-
-function splitWalletDataAndKeys (combined) {
-  const walletData = {}
-  const keys = {}
-  for (const [k, v] of Object.entries(combined)) {
-    if (KEY_FIELDS.includes(k)) {
-      keys[k] = v
-    } else {
-      walletData[k] = v
-    }
-  }
-  return { walletData, keys }
-}
+const fromHandle = Symbol('Wallet.fromHandle')
 
 class Wallet {
-  constructor (walletDataOrBoth, keysArg) {
-    let walletJson, keysJson
-
-    if (keysArg != null) {
-      // New API: caller provides walletData + keys separately
-      walletJson = walletDataOrBoth instanceof WalletData
-        ? walletDataOrBoth.toString()
-        : (typeof walletDataOrBoth === 'string' ? walletDataOrBoth : JSON.stringify(walletDataOrBoth))
-      keysJson = typeof keysArg === 'string' ? keysArg : JSON.stringify(keysArg)
-    } else {
-      // Backward compat: caller provides one combined object (old v0.3.0-beta.15 shape).
-      // Split it into walletData + keys before calling the new C FFI.
-      let combined
-      if (walletDataOrBoth instanceof WalletData) {
-        combined = JSON.parse(walletDataOrBoth.toString())
-      } else if (typeof walletDataOrBoth === 'string') {
-        combined = JSON.parse(walletDataOrBoth)
-      } else {
-        combined = walletDataOrBoth
-      }
-      const { walletData, keys } = splitWalletDataAndKeys(combined)
-      walletJson = JSON.stringify(walletData)
-      keysJson = JSON.stringify(keys)
+  /**
+   * @param {object} walletData WalletData (dataDir, bitcoinNetwork,
+   *   databaseType, maxAllocationsPerUtxo, supportedSchemas,
+   *   allowRecklessSchemas, ...)
+   * @param {object} singlesigKeys SinglesigKeys (accountXpubVanilla,
+   *   accountXpubColored, vanillaKeychain, masterFingerprint, mnemonic,
+   *   witnessVersion)
+   */
+  constructor (walletData, singlesigKeys) {
+    if (walletData === fromHandle) {
+      this.wallet = singlesigKeys
+      return
     }
-
-    this._handle = binding.newWallet(walletJson, keysJson)
+    new WalletData(walletData) // eslint-disable-line no-new
+    new SinglesigKeys(singlesigKeys) // eslint-disable-line no-new
+    this.wallet = binding.newWallet(stringifyJson(walletData), stringifyJson(singlesigKeys))
   }
 
-  goOnline (skipConsistencyCheck, electrumUrl) {
-    const handle = binding.goOnline(this._handle, !!skipConsistencyCheck, electrumUrl)
-    return new Online(handle)
+  /**
+   * Loads an existing wallet.
+   * @param {string} dataDir the same dataDir given to new Wallet()
+   * @param {string} masterFingerprint
+   * @param {string|null} mnemonic null for a watch-only wallet
+   */
+  static load (dataDir, masterFingerprint, mnemonic) {
+    validateTypes({ dataDir, masterFingerprint, mnemonic },
+      { dataDir: 'string', masterFingerprint: 'string', mnemonic: 'string?' })
+    return new Wallet(fromHandle, binding.loadWallet(dataDir, masterFingerprint, mnemonic))
   }
+
+  get _w () {
+    if (!this.wallet) throw new Error('The wallet has been dropped')
+    return this.wallet
+  }
+
+  /** Frees the native wallet. The object cannot be used afterwards. */
+  drop () {
+    if (this.wallet) {
+      binding.freeWallet(this.wallet)
+      this.wallet = null
+    }
+  }
+
+  // ── Online session ────────────────────────────────────────────────────────
+
+  /**
+   * @param {object} onlineOptions OnlineOptions (indexerConfig,
+   *   skipConsistencyCheck, vanillaSyncLookback, failedWitnessReceiveGraceSecs,
+   *   proxyAuthKeys, evmChains: {} or { [chainId]: EvmChain })
+   * @returns {{ id: bigint }}
+   */
+  goOnline (onlineOptions) {
+    validateTypes({ onlineOptions }, { onlineOptions: 'object' })
+    validateTypes(onlineOptions, {
+      indexerConfig: 'object',
+      skipConsistencyCheck: 'boolean',
+      vanillaSyncLookback: 'u32',
+      failedWitnessReceiveGraceSecs: 'u32',
+      proxyAuthKeys: 'object',
+      evmChains: 'object'
+    })
+    // evmChains maps EIP-155 chain ids to EvmChain objects; it may be empty
+    Object.entries(onlineOptions.evmChains).forEach(([chainId, chain]) => {
+      if (!/^\d+$/.test(chainId) || !fitsIntegerType(BigInt(chainId), 'u64')) {
+        throw new TypeError(`evmChains key ${chainId} must be a chain id in the u64 range`)
+      }
+      validateTypes(chain, { rpcUrl: 'string', minMintLockBlocks: 'u64', maxMintLockBlocks: 'u64' })
+    })
+    return parseOnline(binding.goOnline(this._w, stringifyJson(onlineOptions)))
+  }
+
+  // ── Queries ───────────────────────────────────────────────────────────────
 
   getAddress () {
-    return binding.getAddress(this._handle)
+    return binding.getAddress(this._w)
   }
 
   getAssetBalance (assetId) {
-    return parseResult(binding.getAssetBalance(this._handle, assetId))
+    validateTypes({ assetId }, { assetId: 'string' })
+    return parseJson(binding.getAssetBalance(this._w, assetId))
   }
 
+  getAssetMetadata (assetId) {
+    validateTypes({ assetId }, { assetId: 'string' })
+    return parseJson(binding.getAssetMetadata(this._w, assetId))
+  }
+
+  /** `online` may be null to read the cached balance. */
   getBtcBalance (online, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.getBtcBalance(this._handle, onlineHandle || null, !!skipSync))
+    validateTypes({ skipSync }, { skipSync: 'boolean' })
+    validateOptionalOnline(online)
+    return parseJson(binding.getBtcBalance(this._w, serializeOnline(online), skipSync))
   }
 
   getFeeEstimation (online, blocks) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.getFeeEstimation(this._handle, onlineHandle, toFFIString(blocks)))
+    validateOnline(online)
+    validateTypes({ blocks }, { blocks: 'u16' })
+    return parseJson(binding.getFeeEstimation(this._w, serializeOnline(online), serializeInteger(blocks)))
   }
 
+  /** The mints the transfer to `recipientId` pays, null if it pays none. */
+  getReceivedMint (recipientId) {
+    validateTypes({ recipientId }, { recipientId: 'string' })
+    return parseJson(binding.getReceivedMint(this._w, recipientId))
+  }
+
+  /** @param {string[]} filterAssetSchemas empty for all schemas */
   listAssets (filterAssetSchemas) {
-    return parseResult(binding.listAssets(this._handle, toFFIString(filterAssetSchemas)))
+    validateTypes({ filterAssetSchemas }, { filterAssetSchemas: 'array[string]' })
+    validateEnumValues({ filterAssetSchemas }, { filterAssetSchemas: AssetSchema })
+    return parseJson(binding.listAssets(this._w, stringifyJson(filterAssetSchemas)))
   }
 
-  listTransfers (assetIdOpt) {
-    return parseResult(binding.listTransfers(this._handle, assetIdOpt || null))
+  /**
+   * @param {'AnyOrNone'|'None'|{ Id: string }} assetFilter
+   * @param {null|'All'|{ Txid: string }|{ BatchTransfer: bigint }} scope null for all
+   */
+  listTransfers (assetFilter, scope) {
+    validateTypes({ assetFilter, scope }, { assetFilter: 'string|object', scope: 'string|object?' })
+    if (scope !== null && scope !== 'All') {
+      validateTypes({ scope }, { scope: 'object' })
+      const variants = Object.keys(scope)
+      if (variants.length !== 1 || !['Txid', 'BatchTransfer'].includes(variants[0])) {
+        throw new TypeError('scope must be null, All, or have a single Txid or BatchTransfer key')
+      }
+      if (variants[0] === 'Txid') validateTypes(scope, { Txid: 'string' })
+      else checkInteger(scope.BatchTransfer, 'i32', 'scope.BatchTransfer')
+    }
+    if (typeof assetFilter === 'string') {
+      if (!['AnyOrNone', 'None'].includes(assetFilter)) {
+        throw new TypeError('assetFilter must be AnyOrNone or None if a string')
+      }
+    } else {
+      validateTypes({ assetFilter }, { assetFilter: 'object' })
+      validateTypes(assetFilter, { Id: 'string' })
+    }
+    return parseJson(binding.listTransfers(this._w, stringifyJson(assetFilter), stringifyOptionalJson(scope)))
   }
 
   listTransactions (online, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.listTransactions(this._handle, onlineHandle, !!skipSync))
+    validateOptionalOnline(online)
+    validateTypes({ skipSync }, { skipSync: 'boolean' })
+    return parseJson(binding.listTransactions(this._w, serializeOnline(online), skipSync))
   }
 
   listUnspents (online, settledOnly, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.listUnspents(this._handle, onlineHandle, !!settledOnly, !!skipSync))
+    validateOptionalOnline(online)
+    validateTypes({ settledOnly, skipSync }, { settledOnly: 'boolean', skipSync: 'boolean' })
+    return parseJson(binding.listUnspents(this._w, serializeOnline(online), settledOnly, skipSync))
   }
 
-  sync (online) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.sync(this._handle, onlineHandle))
+  /** @param {object} options SyncOptions ({ keychain, strategy }) */
+  sync (online, options) {
+    validateOnline(online)
+    validateTypes({ options }, { options: 'object' })
+    validateTypes(options, { keychain: 'string|object', strategy: 'string' })
+    validateEnumValues(options, { strategy: SyncStrategy })
+    if (trueTypeOf(options.keychain) === 'object') {
+      validateTypes(options.keychain, { Vanilla: 'object' })
+      validateTypes(options.keychain.Vanilla, { lookback: 'u32' })
+    } else {
+      validateEnumValues(options, { keychain: SyncKeychain })
+    }
+    return parseJson(binding.sync(this._w, serializeOnline(online), stringifyJson(options)))
   }
 
-  refresh (online, assetIdOpt, filter, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.refresh(this._handle, onlineHandle, assetIdOpt || null, toFFIString(filter), !!skipSync))
+  /** @param {object[]} filter RefreshFilter list, empty for all */
+  refresh (online, assetId, filter, skipSync) {
+    validateOnline(online)
+    validateTypes({ assetId, filter, skipSync }, { assetId: 'string?', filter: 'array[object]', skipSync: 'boolean' })
+    return parseJson(binding.refresh(this._w, serializeOnline(online), assetId, stringifyJson(filter), skipSync))
   }
 
-  createUtxos (online, upTo, numOpt, sizeOpt, feeRate, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.createUtxos(this._handle, onlineHandle, !!upTo,
-      toFFIString(numOpt), toFFIString(sizeOpt), toFFIString(feeRate), !!skipSync))
+  deleteTransfers (batchTransferIdx, noAssetOnly) {
+    validateTypes({ batchTransferIdx, noAssetOnly }, { batchTransferIdx: 'i32?', noAssetOnly: 'boolean' })
+    return parseJson(binding.deleteTransfers(this._w, serializeInteger(batchTransferIdx), noAssetOnly))
   }
 
-  createUtxosBegin (online, upTo, numOpt, sizeOpt, feeRate, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return binding.createUtxosBegin(this._handle, onlineHandle, !!upTo,
-      toFFIString(numOpt), toFFIString(sizeOpt), toFFIString(feeRate), !!skipSync)  // returns raw PSBT string
+  failTransfers (online, batchTransferIdx, noAssetOnly, skipSync) {
+    validateOnline(online)
+    validateTypes({ batchTransferIdx, noAssetOnly, skipSync },
+      { batchTransferIdx: 'i32?', noAssetOnly: 'boolean', skipSync: 'boolean' })
+    return parseJson(binding.failTransfers(this._w, serializeOnline(online), serializeInteger(batchTransferIdx),
+      noAssetOnly, skipSync))
   }
 
-  createUtxosEnd (online, signedPsbt, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.createUtxosEnd(this._handle, onlineHandle, signedPsbt, !!skipSync))
+  // ── UTXOs ─────────────────────────────────────────────────────────────────
+
+  createUtxos (online, upTo, num, size, feeRate, skipSync) {
+    validateOnline(online)
+    validateTypes({ upTo, num, size, feeRate, skipSync },
+      { upTo: 'boolean', num: 'u8?', size: 'u32?', feeRate: 'u64', skipSync: 'boolean' })
+    return parseJson(binding.createUtxos(this._w, serializeOnline(online), upTo, serializeInteger(num),
+      serializeInteger(size), serializeInteger(feeRate), skipSync))
   }
 
-  send (online, recipientMap, donation, feeRate, minConfirmations, expirationTimestampOpt, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.send(this._handle, onlineHandle, toFFIString(recipientMap), !!donation,
-      toFFIString(feeRate), toFFIString(minConfirmations), toFFIString(expirationTimestampOpt), !!skipSync))
+  /** @returns {string} unsigned PSBT */
+  createUtxosBegin (online, upTo, num, size, feeRate, skipSync, dryRun) {
+    validateOnline(online)
+    validateTypes({ upTo, num, size, feeRate, skipSync, dryRun },
+      { upTo: 'boolean', num: 'u8?', size: 'u32?', feeRate: 'u64', skipSync: 'boolean', dryRun: 'boolean' })
+    return binding.createUtxosBegin(this._w, serializeOnline(online), upTo, serializeInteger(num),
+      serializeInteger(size), serializeInteger(feeRate), skipSync, dryRun)
   }
 
-  sendBegin (online, recipientMap, donation, feeRate, minConfirmations, expirationTimestampOpt, dryRun) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return binding.sendBegin(this._handle, onlineHandle, toFFIString(recipientMap), !!donation,
-      toFFIString(feeRate), toFFIString(minConfirmations), toFFIString(expirationTimestampOpt), !!dryRun)  // returns raw PSBT string
+  createUtxosEnd (online, signedPsbt) {
+    validateOnline(online)
+    validateTypes({ signedPsbt }, { signedPsbt: 'string' })
+    return parseJson(binding.createUtxosEnd(this._w, serializeOnline(online), signedPsbt))
   }
 
-  sendEnd (online, signedPsbt, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.sendEnd(this._handle, onlineHandle, signedPsbt, !!skipSync))
+  /** @returns {string} unsigned PSBT */
+  drainToBegin (online, address, feeRate, dryRun) {
+    validateOnline(online)
+    validateTypes({ address, feeRate, dryRun }, { address: 'string', feeRate: 'u64', dryRun: 'boolean' })
+    return binding.drainToBegin(this._w, serializeOnline(online), address, serializeInteger(feeRate), dryRun)
   }
 
+  /** @returns {string} txid */
+  drainToEnd (online, signedPsbt) {
+    validateOnline(online)
+    validateTypes({ signedPsbt }, { signedPsbt: 'string' })
+    return binding.drainToEnd(this._w, serializeOnline(online), signedPsbt)
+  }
+
+  // ── Send ──────────────────────────────────────────────────────────────────
+
+  /** @param {object} recipientMap { [assetId]: Recipient[] } */
+  send (online, recipientMap, donation, feeRate, minConfirmations, expirationTimestamp, senderTransportEndpoint) {
+    validateOnline(online)
+    validateTypes({ recipientMap, donation, feeRate, minConfirmations, expirationTimestamp, senderTransportEndpoint }, {
+      recipientMap: 'object',
+      donation: 'boolean',
+      feeRate: 'u64',
+      minConfirmations: 'u8',
+      expirationTimestamp: 'u64',
+      senderTransportEndpoint: 'string?'
+    })
+    validateRecipientMap(recipientMap)
+    return parseJson(binding.send(this._w, serializeOnline(online), stringifyJson(recipientMap), donation,
+      serializeInteger(feeRate), serializeInteger(minConfirmations), serializeInteger(expirationTimestamp),
+      senderTransportEndpoint))
+  }
+
+  sendBegin (online, recipientMap, donation, feeRate, minConfirmations, expirationTimestamp,
+    senderTransportEndpoint, dryRun) {
+    validateOnline(online)
+    validateTypes({ recipientMap, donation, feeRate, minConfirmations, expirationTimestamp, senderTransportEndpoint, dryRun }, {
+      recipientMap: 'object',
+      donation: 'boolean',
+      feeRate: 'u64',
+      minConfirmations: 'u8',
+      expirationTimestamp: 'u64',
+      senderTransportEndpoint: 'string?',
+      dryRun: 'boolean'
+    })
+    validateRecipientMap(recipientMap)
+    return parseJson(binding.sendBegin(this._w, serializeOnline(online), stringifyJson(recipientMap), donation,
+      serializeInteger(feeRate), serializeInteger(minConfirmations), serializeInteger(expirationTimestamp),
+      senderTransportEndpoint, dryRun))
+  }
+
+  sendEnd (online, signedPsbt) {
+    validateOnline(online)
+    validateTypes({ signedPsbt }, { signedPsbt: 'string' })
+    return parseJson(binding.sendEnd(this._w, serializeOnline(online), signedPsbt))
+  }
+
+  /** @returns {string} txid */
   sendBtc (online, address, amount, feeRate, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.sendBtc(this._handle, onlineHandle, address, toFFIString(amount),
-      toFFIString(feeRate), !!skipSync))
+    validateOnline(online)
+    validateTypes({ address, amount, feeRate, skipSync },
+      { address: 'string', amount: 'u64', feeRate: 'u64', skipSync: 'boolean' })
+    return binding.sendBtc(this._w, serializeOnline(online), address, serializeInteger(amount),
+      serializeInteger(feeRate), skipSync)
   }
 
-  sendBtcBegin (online, address, amount, feeRate, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return binding.sendBtcBegin(this._handle, onlineHandle, address, toFFIString(amount),
-      toFFIString(feeRate), !!skipSync)
+  /** @returns {string} unsigned PSBT */
+  sendBtcBegin (online, address, amount, feeRate, skipSync, dryRun) {
+    validateOnline(online)
+    validateTypes({ address, amount, feeRate, skipSync, dryRun },
+      { address: 'string', amount: 'u64', feeRate: 'u64', skipSync: 'boolean', dryRun: 'boolean' })
+    return binding.sendBtcBegin(this._w, serializeOnline(online), address, serializeInteger(amount),
+      serializeInteger(feeRate), skipSync, dryRun)
   }
 
-  sendBtcEnd (online, signedPsbt, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.sendBtcEnd(this._handle, onlineHandle, signedPsbt, !!skipSync))
+  /** @returns {string} txid */
+  sendBtcEnd (online, signedPsbt) {
+    validateOnline(online)
+    validateTypes({ signedPsbt }, { signedPsbt: 'string' })
+    return binding.sendBtcEnd(this._w, serializeOnline(online), signedPsbt)
   }
 
-  blindReceive (assetIdOpt, assignment, durationSecondsOpt, transportEndpoints, minConfirmations) {
-    return parseResult(binding.blindReceive(this._handle, assetIdOpt || null, toFFIString(assignment),
-      toFFIString(durationSecondsOpt), toFFIString(transportEndpoints), toFFIString(minConfirmations)))
+  // ── Receive ───────────────────────────────────────────────────────────────
+
+  /**
+   * @param {object|null} online needed when transportEndpoints is not empty
+   * @param assignment e.g. { Fungible: 100n }, 'Any', 'NonFungible'
+   * @param {string} receiveAmountPolicy one of ReceiveAmountPolicy
+   */
+  blindReceive (online, assetId, assignment, receiveAmountPolicy, expirationTimestamp, transportEndpoints,
+    minConfirmations, encryption, quota) {
+    this._checkReceive(online, assetId, assignment, receiveAmountPolicy, expirationTimestamp, transportEndpoints,
+      minConfirmations, encryption, quota)
+    return parseJson(binding.blindReceive(this._w, serializeOnline(online), assetId, stringifyJson(assignment),
+      stringifyJson(receiveAmountPolicy), serializeInteger(expirationTimestamp), stringifyJson(transportEndpoints),
+      serializeInteger(minConfirmations), stringifyOptionalJson(encryption), serializeInteger(quota)))
   }
 
-  witnessReceive (assetIdOpt, assignment, durationSecondsOpt, transportEndpoints, minConfirmations) {
-    return parseResult(binding.witnessReceive(this._handle, assetIdOpt || null, toFFIString(assignment),
-      toFFIString(durationSecondsOpt), toFFIString(transportEndpoints), toFFIString(minConfirmations)))
+  witnessReceive (online, assetId, assignment, receiveAmountPolicy, expirationTimestamp, transportEndpoints,
+    minConfirmations, encryption, quota, address) {
+    this._checkReceive(online, assetId, assignment, receiveAmountPolicy, expirationTimestamp, transportEndpoints,
+      minConfirmations, encryption, quota)
+    validateTypes({ address }, { address: 'string?' })
+    return parseJson(binding.witnessReceive(this._w, serializeOnline(online), assetId, stringifyJson(assignment),
+      stringifyJson(receiveAmountPolicy), serializeInteger(expirationTimestamp), stringifyJson(transportEndpoints),
+      serializeInteger(minConfirmations), stringifyOptionalJson(encryption), serializeInteger(quota), address))
   }
 
-  issueAssetNia (ticker, name, precision, amounts) {
-    return parseResult(binding.issueAssetNia(this._handle, ticker, name, toFFIString(precision), toFFIString(amounts)))
+  _checkReceive (online, assetId, assignment, receiveAmountPolicy, expirationTimestamp, transportEndpoints,
+    minConfirmations, encryption, quota) {
+    validateOptionalOnline(online)
+    validateTypes({ assetId, assignment, receiveAmountPolicy, expirationTimestamp, transportEndpoints, minConfirmations, encryption, quota }, {
+      assetId: 'string?',
+      receiveAmountPolicy: 'string',
+      expirationTimestamp: 'u64',
+      transportEndpoints: 'array[string]',
+      minConfirmations: 'u8',
+      encryption: 'string?',
+      quota: 'u32?'
+    })
+    validateAssignment(assignment, 'assignment')
+    validateEnumValues({ receiveAmountPolicy, encryption },
+      { receiveAmountPolicy: ReceiveAmountPolicy, encryption: Encryption })
   }
 
-  // SWIG-compatible uppercase aliases (rgb-lib-client.ts uses these)
+  // ── Issuance ──────────────────────────────────────────────────────────────
+
   issueAssetNIA (ticker, name, precision, amounts) {
-    return this.issueAssetNia(ticker, name, precision, amounts)
+    validateTypes({ ticker, name, precision, amounts },
+      { ticker: 'string', name: 'string', precision: 'u8', amounts: 'array[u64]' })
+    return parseJson(binding.issueAssetNia(this._w, ticker, name, serializeInteger(precision),
+      serializeIntegers(amounts)))
   }
 
-  issueAssetCfa (name, detailsOpt, precision, amounts, filePathOpt) {
-    return parseResult(binding.issueAssetCfa(this._handle, name, detailsOpt || null,
-      toFFIString(precision), toFFIString(amounts), filePathOpt || null))
+  issueAssetCFA (name, details, precision, amounts, filePath) {
+    validateTypes({ name, details, precision, amounts, filePath },
+      { name: 'string', details: 'string?', precision: 'u8', amounts: 'array[u64]', filePath: 'string?' })
+    return parseJson(binding.issueAssetCfa(this._w, name, details, serializeInteger(precision),
+      serializeIntegers(amounts), filePath))
   }
 
-  issueAssetCFA (name, detailsOpt, precision, amounts, filePathOpt) {
-    return this.issueAssetCfa(name, detailsOpt, precision, amounts, filePathOpt)
+  issueAssetUDA (ticker, name, details, precision, mediaFilePath, attachmentsFilePaths) {
+    validateTypes({ ticker, name, details, precision, mediaFilePath, attachmentsFilePaths }, {
+      ticker: 'string',
+      name: 'string',
+      details: 'string?',
+      precision: 'u8',
+      mediaFilePath: 'string?',
+      attachmentsFilePaths: 'array[string]'
+    })
+    return parseJson(binding.issueAssetUda(this._w, ticker, name, details, serializeInteger(precision),
+      mediaFilePath, stringifyJson(attachmentsFilePaths)))
   }
 
-  issueAssetIfa (ticker, name, precision, amounts, inflationAmounts, rejectListUrlOpt) {
-    return parseResult(binding.issueAssetIfa(this._handle, ticker, name, toFFIString(precision), toFFIString(amounts),
-      toFFIString(inflationAmounts), rejectListUrlOpt || null))
+  issueAssetIFA (ticker, name, precision, amounts, inflationAmounts, rejectListUrl, linkRight,
+    linkedFromContract, skipContractChecks) {
+    validateTypes({ ticker, name, precision, amounts, inflationAmounts, rejectListUrl, linkRight, linkedFromContract, skipContractChecks }, {
+      ticker: 'string',
+      name: 'string',
+      precision: 'u8',
+      amounts: 'array[u64]',
+      inflationAmounts: 'array[u64]',
+      rejectListUrl: 'string?',
+      linkRight: 'boolean',
+      linkedFromContract: 'string?',
+      skipContractChecks: 'boolean'
+    })
+    return parseJson(binding.issueAssetIfa(this._w, ticker, name, serializeInteger(precision),
+      serializeIntegers(amounts), serializeIntegers(inflationAmounts), rejectListUrl, linkRight,
+      linkedFromContract, skipContractChecks))
   }
 
-  issueAssetUda (ticker, name, detailsOpt, precision, mediaFilePathOpt, attachmentsFilePaths) {
-    return parseResult(binding.issueAssetUda(this._handle, ticker, name, detailsOpt || null,
-      toFFIString(precision), mediaFilePathOpt || null, toFFIString(attachmentsFilePaths)))
+  issueAssetBFA (ticker, name, precision, mintRights, chainId, contractAddress, rejectListAddress, linkRight,
+    linkedFromContract, skipContractChecks) {
+    validateTypes({ ticker, name, precision, mintRights, chainId, contractAddress, rejectListAddress, linkRight, linkedFromContract, skipContractChecks }, {
+      ticker: 'string',
+      name: 'string',
+      precision: 'u8',
+      mintRights: 'u8',
+      chainId: 'u64',
+      contractAddress: 'string',
+      rejectListAddress: 'string?',
+      linkRight: 'boolean',
+      linkedFromContract: 'string?',
+      skipContractChecks: 'boolean'
+    })
+    return parseJson(binding.issueAssetBfa(this._w, ticker, name, serializeInteger(precision),
+      serializeInteger(mintRights), serializeInteger(chainId), contractAddress, rejectListAddress, linkRight,
+      linkedFromContract, skipContractChecks))
   }
 
-  issueAssetUDA (ticker, name, detailsOpt, precision, mediaFilePathOpt, attachmentsFilePaths) {
-    return this.issueAssetUda(ticker, name, detailsOpt, precision, mediaFilePathOpt, attachmentsFilePaths)
-  }
+  // ── Inflation, burn, mint, link ───────────────────────────────────────────
 
   inflate (online, assetId, inflationAmounts, feeRate, minConfirmations) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.inflate(this._handle, onlineHandle, assetId, toFFIString(inflationAmounts),
-      toFFIString(feeRate), toFFIString(minConfirmations)))
+    this._checkInflate(online, assetId, inflationAmounts, feeRate, minConfirmations)
+    return parseJson(binding.inflate(this._w, serializeOnline(online), assetId, serializeIntegers(inflationAmounts),
+      serializeInteger(feeRate), serializeInteger(minConfirmations)))
   }
 
   inflateBegin (online, assetId, inflationAmounts, feeRate, minConfirmations, dryRun) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.inflateBegin(this._handle, onlineHandle, assetId, toFFIString(inflationAmounts),
-      toFFIString(feeRate), toFFIString(minConfirmations), !!dryRun))
+    this._checkInflate(online, assetId, inflationAmounts, feeRate, minConfirmations)
+    validateTypes({ dryRun }, { dryRun: 'boolean' })
+    return parseJson(binding.inflateBegin(this._w, serializeOnline(online), assetId,
+      serializeIntegers(inflationAmounts), serializeInteger(feeRate), serializeInteger(minConfirmations), dryRun))
   }
 
   inflateEnd (online, signedPsbt) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.inflateEnd(this._handle, onlineHandle, signedPsbt))
+    validateOnline(online)
+    validateTypes({ signedPsbt }, { signedPsbt: 'string' })
+    return parseJson(binding.inflateEnd(this._w, serializeOnline(online), signedPsbt))
   }
 
-  drainToBegin (online, address, destroyAssets, feeRate) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return binding.drainToBegin(this._handle, onlineHandle, address, !!destroyAssets, toFFIString(feeRate))
+  _checkInflate (online, assetId, inflationAmounts, feeRate, minConfirmations) {
+    validateOnline(online)
+    validateTypes({ assetId, inflationAmounts, feeRate, minConfirmations },
+      { assetId: 'string', inflationAmounts: 'array[u64]', feeRate: 'u64', minConfirmations: 'u8' })
   }
 
-  drainToEnd (online, signedPsbt) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.drainToEnd(this._handle, onlineHandle, signedPsbt))
+  /** @param {string|null} burnReason 32 bytes, in hex */
+  burn (online, assetId, amount, burnReason, feeRate, minConfirmations) {
+    this._checkBurn(online, assetId, amount, burnReason, feeRate, minConfirmations)
+    return parseJson(binding.burn(this._w, serializeOnline(online), assetId, serializeInteger(amount), burnReason,
+      serializeInteger(feeRate), serializeInteger(minConfirmations)))
   }
 
-  signPsbt (unsignedPsbt) {
-    return binding.signPsbt(this._handle, unsignedPsbt)  // returns raw PSBT string, no parse
+  burnBegin (online, assetId, amount, burnReason, feeRate, minConfirmations, dryRun) {
+    this._checkBurn(online, assetId, amount, burnReason, feeRate, minConfirmations)
+    validateTypes({ dryRun }, { dryRun: 'boolean' })
+    return parseJson(binding.burnBegin(this._w, serializeOnline(online), assetId, serializeInteger(amount),
+      burnReason, serializeInteger(feeRate), serializeInteger(minConfirmations), dryRun))
   }
 
-  finalizePsbt (signedPsbt) {
-    return binding.finalizePsbt(this._handle, signedPsbt)  // returns raw PSBT string, no parse
+  burnEnd (online, signedPsbt) {
+    validateOnline(online)
+    validateTypes({ signedPsbt }, { signedPsbt: 'string' })
+    return parseJson(binding.burnEnd(this._w, serializeOnline(online), signedPsbt))
   }
+
+  _checkBurn (online, assetId, amount, burnReason, feeRate, minConfirmations) {
+    validateOnline(online)
+    validateTypes({ assetId, amount, burnReason, feeRate, minConfirmations },
+      { assetId: 'string', amount: 'u64', burnReason: 'string?', feeRate: 'u64', minConfirmations: 'u8' })
+  }
+
+  /**
+   * @param {object} recipient the mint's Recipient
+   * @param {string} senderTransportEndpoint the proxy the consignment is posted to
+   */
+  mintBegin (online, assetId, recipient, beforeBlock, feeRate, minConfirmations, senderTransportEndpoint) {
+    validateOnline(online)
+    validateTypes({ assetId, recipient, beforeBlock, feeRate, minConfirmations, senderTransportEndpoint }, {
+      assetId: 'string',
+      recipient: 'object',
+      beforeBlock: 'u64',
+      feeRate: 'u64',
+      minConfirmations: 'u8',
+      senderTransportEndpoint: 'string'
+    })
+    validateRecipient(recipient, 'recipient')
+    return parseJson(binding.mintBegin(this._w, serializeOnline(online), assetId, stringifyJson(recipient),
+      serializeInteger(beforeBlock), serializeInteger(feeRate), serializeInteger(minConfirmations),
+      senderTransportEndpoint))
+  }
+
+  mintEnd (online, signedPsbt) {
+    validateOnline(online)
+    validateTypes({ signedPsbt }, { signedPsbt: 'string' })
+    return parseJson(binding.mintEnd(this._w, serializeOnline(online), signedPsbt))
+  }
+
+  link (online, assetId, linkedToContract, feeRate, minConfirmations, skipContractChecks) {
+    this._checkLink(online, assetId, linkedToContract, feeRate, minConfirmations, skipContractChecks)
+    return parseJson(binding.link(this._w, serializeOnline(online), assetId, linkedToContract,
+      serializeInteger(feeRate), serializeInteger(minConfirmations), skipContractChecks))
+  }
+
+  linkBegin (online, assetId, linkedToContract, feeRate, minConfirmations, skipContractChecks, dryRun) {
+    this._checkLink(online, assetId, linkedToContract, feeRate, minConfirmations, skipContractChecks)
+    validateTypes({ dryRun }, { dryRun: 'boolean' })
+    return parseJson(binding.linkBegin(this._w, serializeOnline(online), assetId, linkedToContract,
+      serializeInteger(feeRate), serializeInteger(minConfirmations), skipContractChecks, dryRun))
+  }
+
+  linkEnd (online, signedPsbt) {
+    validateOnline(online)
+    validateTypes({ signedPsbt }, { signedPsbt: 'string' })
+    return parseJson(binding.linkEnd(this._w, serializeOnline(online), signedPsbt))
+  }
+
+  _checkLink (online, assetId, linkedToContract, feeRate, minConfirmations, skipContractChecks) {
+    validateOnline(online)
+    validateTypes({ assetId, linkedToContract, feeRate, minConfirmations, skipContractChecks }, {
+      assetId: 'string',
+      linkedToContract: 'string',
+      feeRate: 'u64',
+      minConfirmations: 'u8',
+      skipContractChecks: 'boolean'
+    })
+  }
+
+  // ── PSBT ──────────────────────────────────────────────────────────────────
+
+  /** Signs with the wallet's mnemonic. @returns {string} signed PSBT */
+  signPsbt (psbt) {
+    validateTypes({ psbt }, { psbt: 'string' })
+    return binding.signPsbt(this._w, psbt)
+  }
+
+  /** @returns {string} finalized PSBT */
+  finalizePsbt (psbt) {
+    validateTypes({ psbt }, { psbt: 'string' })
+    return binding.finalizePsbt(this._w, psbt)
+  }
+
+  // ── Backup and contracts ──────────────────────────────────────────────────
 
   backup (backupPath, password) {
-    return binding.backup(this._handle, backupPath, password)
+    validateTypes({ backupPath, password }, { backupPath: 'string', password: 'string' })
+    binding.backup(this._w, backupPath, password)
   }
 
   backupInfo () {
-    return parseResult(binding.backupInfo(this._handle))
+    return parseJson(binding.backupInfo(this._w))
   }
 
-  // ───── v0.3.0-beta.15 additions ─────
-
-  getAssetMetadata (assetId) {
-    return parseResult(binding.getAssetMetadata(this._handle, assetId))
+  importContract (contractPath, mediaFilePaths) {
+    validateTypes({ contractPath, mediaFilePaths }, { contractPath: 'string', mediaFilePaths: 'array[string]' })
+    binding.importContract(this._w, contractPath, stringifyJson(mediaFilePaths))
   }
 
-  deleteTransfers (batchTransferIdxOpt, noAssetOnly) {
-    return parseResult(binding.deleteTransfers(this._handle, toFFIString(batchTransferIdxOpt), !!noAssetOnly))
-  }
-
-  failTransfers (online, batchTransferIdxOpt, noAssetOnly, skipSync) {
-    const onlineHandle = online instanceof Online ? online._handle : online
-    return parseResult(binding.failTransfers(this._handle, onlineHandle, toFFIString(batchTransferIdxOpt), !!noAssetOnly, !!skipSync))
-  }
-
-  rotateColoredAddress () {
-    return parseResult(binding.rotateColoredAddress(this._handle))
-  }
-
-  rotateVanillaAddress () {
-    return parseResult(binding.rotateVanillaAddress(this._handle))
-  }
-
-  // VSS backup methods
-  configureVssBackup (configJson) {
-    return parseResult(binding.configureVssBackup(this._handle, toFFIString(configJson)))
-  }
-
-  disableVssAutoBackup () {
-    return parseResult(binding.disableVssAutoBackup(this._handle))
-  }
-
-  vssBackup (vssClient) {
-    const clientHandle = vssClient instanceof VssBackupClient ? vssClient._handle : vssClient
-    return parseResult(binding.vssBackup(this._handle, clientHandle))
-  }
-
-  vssBackupInfo (vssClient) {
-    const clientHandle = vssClient instanceof VssBackupClient ? vssClient._handle : vssClient
-    return parseResult(binding.vssBackupInfo(this._handle, clientHandle))
-  }
-
-  drop () {
-    if (this._handle) {
-      binding.freeWallet(this._handle)
-      this._handle = null
-    }
+  /** @returns {string} path of the exported contract */
+  exportContract (assetId, destinationDir) {
+    validateTypes({ assetId, destinationDir }, { assetId: 'string', destinationDir: 'string' })
+    return binding.exportContract(this._w, assetId, destinationDir)
   }
 }
 
 // ============================================================================
-// VssBackupClient (v0.3.0-beta.15)
+// Module functions
 // ============================================================================
 
-class VssBackupClient {
-  constructor (handle) {
-    this._handle = handle
-  }
+function generateKeys (bitcoinNetwork, witnessVersion) {
+  validateTypes({ bitcoinNetwork, witnessVersion }, { bitcoinNetwork: 'string', witnessVersion: 'string' })
+  validateEnumValues({ bitcoinNetwork, witnessVersion },
+    { bitcoinNetwork: BitcoinNetwork, witnessVersion: WitnessVersion })
+  return parseJson(binding.generateKeys(bitcoinNetwork, witnessVersion))
+}
 
-  static create (configJson) {
-    const handle = binding.newVssBackupClient(toFFIString(configJson))
-    return new VssBackupClient(handle)
-  }
+function restoreKeys (bitcoinNetwork, mnemonic, witnessVersion) {
+  validateTypes({ bitcoinNetwork, mnemonic, witnessVersion },
+    { bitcoinNetwork: 'string', mnemonic: 'string', witnessVersion: 'string' })
+  validateEnumValues({ bitcoinNetwork, witnessVersion },
+    { bitcoinNetwork: BitcoinNetwork, witnessVersion: WitnessVersion })
+  return parseJson(binding.restoreKeys(bitcoinNetwork, mnemonic, witnessVersion))
+}
 
-  encryptionEnabled () {
-    return parseResult(binding.vssBackupClientEncryptionEnabled(this._handle))
-  }
+function restoreBackup (backupPath, password, targetDir) {
+  validateTypes({ backupPath, password, targetDir },
+    { backupPath: 'string', password: 'string', targetDir: 'string' })
+  binding.restoreBackup(backupPath, password, targetDir)
+}
 
-  deleteBackup () {
-    return parseResult(binding.vssDeleteBackup(this._handle))
-  }
+function invoiceData (invoiceString) {
+  validateTypes({ invoiceString }, { invoiceString: 'string' })
+  return parseJson(binding.invoiceData(invoiceString))
+}
 
-  drop () {
-    if (this._handle) {
-      binding.freeVssBackupClient(this._handle)
-      this._handle = null
-    }
-  }
+/** @param {object|null} bitcoindAuth only for a bitcoind indexer */
+function checkIndexerUrl (indexerUrl, bitcoindAuth, bitcoinNetwork) {
+  validateTypes({ indexerUrl, bitcoindAuth, bitcoinNetwork },
+    { indexerUrl: 'string', bitcoindAuth: 'object?', bitcoinNetwork: 'string' })
+  validateEnumValues({ bitcoinNetwork }, { bitcoinNetwork: BitcoinNetwork })
+  return parseJson(binding.checkIndexerUrl(indexerUrl, stringifyOptionalJson(bitcoindAuth), bitcoinNetwork))
+}
+
+function inspectConsignment (consignmentPath, bundleFilter) {
+  validateTypes({ consignmentPath, bundleFilter }, { consignmentPath: 'string' })
+  return parseJson(binding.inspectConsignment(consignmentPath, stringifyJson(bundleFilter)))
+}
+
+function inspectFascia (psbt, fasciaPath, entropy, maxFasciaSize, maxBundles, bitcoinNetwork) {
+  validateTypes({ psbt, fasciaPath, entropy, maxFasciaSize, maxBundles, bitcoinNetwork }, {
+    psbt: 'string',
+    fasciaPath: 'string',
+    entropy: 'u64?',
+    maxFasciaSize: 'u64',
+    maxBundles: 'u32',
+    bitcoinNetwork: 'string'
+  })
+  validateEnumValues({ bitcoinNetwork }, { bitcoinNetwork: BitcoinNetwork })
+  return parseJson(binding.inspectFascia(psbt, fasciaPath, serializeInteger(entropy), serializeInteger(maxFasciaSize),
+    serializeInteger(maxBundles), bitcoinNetwork))
+}
+
+function validateConsignment (consignmentPath, indexerConfig, evmRpcUrls, minConfirmations, options) {
+  validateTypes({ consignmentPath, indexerConfig, evmRpcUrls, minConfirmations, options }, {
+    consignmentPath: 'string',
+    indexerConfig: 'object',
+    evmRpcUrls: 'object',
+    minConfirmations: 'u8?',
+    options: 'object'
+  })
+  return parseJson(binding.validateConsignment(consignmentPath, stringifyJson(indexerConfig),
+    stringifyJson(evmRpcUrls), serializeInteger(minConfirmations), stringifyJson(options)))
 }
 
 // ============================================================================
-// Module exports (matching @utexo/rgb-lib SWIG surface)
+// Module exports
 // ============================================================================
 
 module.exports = {
-  // Classes
   Wallet,
   WalletData,
-  Online,
-  Invoice,
-  VssBackupClient,
+  SinglesigKeys,
 
-  // Enums
-  DatabaseType,
   AssetSchema,
   BitcoinNetwork,
+  DatabaseType,
+  Encryption,
+  ReceiveAmountPolicy,
+  SyncKeychain,
+  SyncStrategy,
+  WitnessVersion,
 
-  // Global functions
-  generateKeys (network) {
-    return parseResult(binding.generateKeys(network))
-  },
-  restoreKeys (network, mnemonic) {
-    return parseResult(binding.restoreKeys(network, mnemonic))
-  },
-  restoreBackup (backupPath, password, targetDir) {
-    return binding.restoreBackup(backupPath, password, targetDir)
-  },
-  dropOnline (online) {
-    if (online instanceof Online) {
-      online.drop()
-    } else if (online) {
-      binding.freeOnline(online)
-    }
-  },
-
-  // v0.3.0-beta.15+ additions — global functions
-  validateConsignment (filePath, indexerUrl, bitcoinNetwork) {
-    return parseResult(binding.validateConsignment(filePath, indexerUrl, bitcoinNetwork))
-  },
-  validateConsignmentOffchain (filePath, txid, indexerUrl, bitcoinNetwork) {
-    return parseResult(binding.validateConsignmentOffchain(filePath, txid, indexerUrl, bitcoinNetwork))
-  },
-  restoreFromVss (configJson, targetDir) {
-    return parseResult(binding.restoreFromVss(toFFIString(configJson), targetDir))
-  }
+  generateKeys,
+  restoreKeys,
+  restoreBackup,
+  invoiceData,
+  checkIndexerUrl,
+  inspectConsignment,
+  inspectFascia,
+  validateConsignment
 }

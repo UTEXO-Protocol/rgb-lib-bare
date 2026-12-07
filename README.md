@@ -1,39 +1,8 @@
 # RGB Lib Bare bindings
 
-[Bare]-runtime native addon for the [rgb-lib] Rust library — built to plug
-RGB into the [Tether WDK] (Wallet Development Kit) alongside BTC, EVM, TON,
-Solana, and the other chains WDK supports.
-
-This project includes `rgb-lib` as a git submodule, wraps its [C FFI] via
-`binding.cc`, and builds a `.bare` native addon using [cmake-bare]. The
-static library is statically linked into the addon so a single `.bare` file
-is self-contained — required for iOS and optimal for Android.
-
-## Why Bare?
-
-Node.js bindings ([rgb-lib-nodejs]) and Swift bindings ([rgb-lib-swift]) cover
-desktop and native iOS. This package exists for a specific consumer: the
-**[Tether WDK]** (Wallet Development Kit). WDK runs its chain-specific wallet
-logic inside a [Bare] worklet — a sandboxed JS runtime that executes inside
-the host app via [react-native-bare-kit] on mobile or as a subprocess on
-desktop. Each supported chain (BTC, EVM, TON, Solana, etc.) ships as a
-`@wdk/wallet-*` package that runs inside the worklet.
-
-For RGB to join WDK, `rgb-lib` needs to be callable from inside that worklet.
-That means:
-
-- The native code must **link statically** into a `.bare` addon (worklets
-  can't dlopen shared libraries the way Node can — and iOS App Store policy
-  forbids dynamic linking anyway).
-- The JS API must be the **same shape** as `@utexo/rgb-lib` (the Node.js
-  package) so [`@utexo/wdk-wallet-rgb`][wdk-wallet-rgb] and [rgb-sdk] can
-  write one code path that works in both runtimes via the `@utexo/rgb-lib`
-  universal loader.
-
-This package is the layer that makes both possible. Consumers don't import it
-directly in React Native code — they import `@utexo/rgb-lib` (or use WDK),
-and the universal loader picks `rgb-lib-bare` when it detects the bare
-runtime.
+Native [Bare] addon for [rgb-lib], used by [@utexo/wdk-wallet-rgb][wdk-wallet-rgb].
+Wraps the pinned Rust library's [C FFI] and links it statically into a `.bare` addon.
+Node.js is used for installation and builds, not as a runtime.
 
 ## Platform support
 
@@ -52,81 +21,145 @@ picks the correct one at install time.
 | Android x64     | `x86_64-linux-android`       | Static  |
 | Android x86     | `i686-linux-android`         | Static  |
 
-Static linking is required for iOS (App Store policy) and gives a single
-self-contained `.bare` addon on Android.
-
-## Requirements
-
-- Node.js 18+ (for `cmake-bare` and install scripts)
-- [bare] runtime (for actually running the addon)
+Android prebuilds are linked with 16 KB page alignment, so they load on
+16 KB page devices (Android 15+), as Google Play requires.
 
 ## Installation
 
-You don't normally install this package directly. It's a transitive
-dependency of [`@utexo/wdk-wallet-rgb`][wdk-wallet-rgb], which gets pulled in
-automatically when you use WDK with the RGB chain enabled.
-
-If you are building something that runs inside a bare worklet and need
-`rgb-lib` directly, you can install it explicitly:
+Requires Node.js 18+ for install scripts and [Bare] to run the addon.
 
 ```sh
 npm install @utexo/rgb-lib-bare
 ```
 
-A postinstall script fetches the pre-built static libraries and `.bare`
-prebuilds from this repo's GitHub Releases. No Rust toolchain or cross-compiler
-is needed on the consumer machine.
+Postinstall downloads the static libraries and addon prebuilds from GitHub Releases.
+No Rust toolchain is needed. WDK users install [@utexo/wdk-wallet-rgb][wdk-wallet-rgb] instead.
 
 ## Usage
 
 ```javascript
-const rgblib = require('@utexo/rgb-lib-bare')
+const rgb = require('@utexo/rgb-lib-bare')
 
-// Generate keys for a new wallet
-const keys = rgblib.generateKeys(rgblib.BitcoinNetwork.Regtest)
-console.log(keys)
+// Keys for a new wallet: { mnemonic, xpub, accountXpubVanilla,
+// accountXpubColored, masterFingerprint, witnessVersion }
+const keys = rgb.generateKeys(rgb.BitcoinNetwork.Regtest, rgb.WitnessVersion.Taproot)
 
-// Create a wallet, use it, then drop it to free native memory
-const wallet = new rgblib.Wallet(walletData)
+const wallet = new rgb.Wallet(
+  {
+    dataDir: '/path/to/data',
+    bitcoinNetwork: rgb.BitcoinNetwork.Regtest,
+    databaseType: rgb.DatabaseType.Sqlite,
+    maxAllocationsPerUtxo: 1n,
+    supportedSchemas: [rgb.AssetSchema.Nia, rgb.AssetSchema.Cfa, rgb.AssetSchema.Uda],
+    allowRecklessSchemas: false
+  },
+  {
+    accountXpubVanilla: keys.accountXpubVanilla,
+    accountXpubColored: keys.accountXpubColored,
+    vanillaKeychain: null,
+    masterFingerprint: keys.masterFingerprint,
+    mnemonic: keys.mnemonic,
+    witnessVersion: rgb.WitnessVersion.Taproot
+  }
+)
+
 try {
   const address = wallet.getAddress()
-  const balance = wallet.getBtcBalance(online, /*skipSync*/ false)
-  // ... more operations
+
+  const online = wallet.goOnline({
+    indexerConfig: { Electrum: { url: 'tcp://localhost:50001' } },
+    skipConsistencyCheck: false,
+    vanillaSyncLookback: 0n,
+    failedWitnessReceiveGraceSecs: 0n,
+    proxyAuthKeys: {},
+    evmChains: {}
+  })
+
+  const balance = wallet.getBtcBalance(online, false) // { vanilla: { settled: 0n, ... }, ... }
+  const assets = wallet.listAssets([])
+
+  // amounts, fee rates and counts are BigInt
+  wallet.createUtxos(online, false, 5n, 1000n, 1n, false)
+  const asset = wallet.issueAssetNIA('TKN', 'Token', 0n, [1000n])
 } finally {
   wallet.drop()
 }
+
+// Later: reopen the same wallet (pass null as mnemonic for watch-only)
+const reopened = rgb.Wallet.load('/path/to/data', keys.masterFingerprint, keys.mnemonic)
+reopened.drop()
 ```
 
-The JavaScript API is class-based and mirrors the shape of `@utexo/rgb-lib`
-(the Node.js package) so code can be written once and run in either runtime
-through the [`@utexo/rgb-lib` universal loader][rgb-lib-nodejs].
+### Conventions
 
-> :warning: **Memory must be freed manually.**
->
-> `Wallet`, `Online`, `Invoice`, and `VssBackupClient` instances hold native
-> resources. Always call `.drop()` when you're done, or wrap usage in a
-> `try…finally` block. Failing to drop will leak Rust-owned memory.
+Uses [rgb-lib-nodejs] typing conventions. Signatures follow UTEXO's current
+[C FFI] and are not interchangeable with the older Node bindings.
 
-## C FFI coverage
+- **Argument order** follows the [C FFI]: the wallet's methods take
+  `online` first where the operation needs one, then the remaining
+  parameters in C FFI order.
+- **Every argument must be given.** Pass `null` for an optional one; a
+  missing (`undefined`) argument throws.
+- **Integers are `BigInt`**, both as arguments and in the results: amounts,
+  fee rates, counts, timestamps, indexes, ids. Each is checked against the
+  range of its Rust type (`u8`, `u16`, `u32`, `u64`, `i32`); a `number` or a
+  value out of range throws. The bytes of byte arrays in results (media data,
+  proofs) stay numbers, and non-integer results (fee estimations) are numbers.
+- **Structured values** (assignments, filters, recipient maps, options) are
+  objects with camelCase keys. Enum variants are plain strings (`'AnyOrNone'`,
+  `'Whatever'`) or single-key objects (`{ Fungible: 100n }`, `{ Id: assetId }`).
+- **`online`** is the plain object `goOnline` returns, `{ id }`. It owns no
+  native resource.
+- **Results** that rgb-lib returns as JSON are parsed. PSBTs, addresses,
+  txids and paths are returned as strings. Calls with no result return
+  `null` or `undefined`.
+- **Errors**: rgb-lib errors are thrown as `Error` with rgb-lib's message,
+  e.g. `RgbLib(InsufficientAllocationSlots)`. A missing or wrongly typed
+  argument throws `TypeError` before any native call.
+- **Memory**: `Wallet` owns native memory. Call `wallet.drop()` when done;
+  it is also freed when garbage-collected. Calling `drop()` twice is safe,
+  and using a dropped wallet throws.
 
-All 50 functions from rgb-lib's C FFI (v0.3.0-beta.15) are wrapped:
+## API
 
-- **Wallet lifecycle** — `newWallet`, `generateKeys`, `restoreKeys`, `goOnline`
+Module functions: `generateKeys`, `restoreKeys`, `restoreBackup`,
+`invoiceData`, `checkIndexerUrl`, `inspectConsignment`, `inspectFascia`,
+`validateConsignment`.
+
+Enums: `AssetSchema` (Nia, Uda, Cfa, Ifa, Bfa), `BitcoinNetwork`,
+`DatabaseType`, `Encryption`, `ReceiveAmountPolicy`, `SyncKeychain`,
+`SyncStrategy`, `WitnessVersion`.
+
+Data objects: `WalletData` and `SinglesigKeys` check a plain object and
+return it.
+
+`Wallet` (`new Wallet(walletData, singlesigKeys)`, `Wallet.load(dataDir,
+masterFingerprint, mnemonic)`, `drop()`):
+
+- **Online** — `goOnline`
 - **Queries** — `getAddress`, `getBtcBalance`, `getAssetBalance`,
-  `getAssetMetadata`, `getFeeEstimation`, `listAssets`, `listTransfers`,
-  `listTransactions`, `listUnspents`
-- **UTXO management** — `createUtxos`, `createUtxosBegin`, `createUtxosEnd`
-- **Send / receive** — `send`, `sendBegin`, `sendEnd`, `sendBtc`,
-  `sendBtcBegin`, `sendBtcEnd`, `blindReceive`, `witnessReceive`
-- **Asset issuance** — `issueAssetNia`, `issueAssetCfa`, `issueAssetIfa`,
-  `issueAssetUda`, `inflate`
+  `getAssetMetadata`, `getFeeEstimation`, `getReceivedMint`, `listAssets`,
+  `listTransfers`, `listTransactions`, `listUnspents`
+- **Sync** — `sync`, `refresh`, `deleteTransfers`, `failTransfers`
+- **UTXOs** — `createUtxos`, `createUtxosBegin`, `createUtxosEnd`,
+  `drainToBegin`, `drainToEnd`
+- **Send** — `send`, `sendBegin`, `sendEnd`, `sendBtc`, `sendBtcBegin`,
+  `sendBtcEnd`
+- **Receive** — `blindReceive`, `witnessReceive`
+- **Issuance** — `issueAssetNIA`, `issueAssetCFA`, `issueAssetUDA`,
+  `issueAssetIFA`, `issueAssetBFA`
+- **Inflate, burn, mint, link** — `inflate`, `inflateBegin`, `inflateEnd`,
+  `burn`, `burnBegin`, `burnEnd`, `mintBegin`, `mintEnd`, `link`,
+  `linkBegin`, `linkEnd`
 - **PSBT** — `signPsbt`, `finalizePsbt`
-- **Invoice** — `invoiceNew`, `invoiceData`, `invoiceString`
-- **Transfer ops** — `refresh`, `sync`, `deleteTransfers`, `failTransfers`
-- **Backup** — `backup`, `backupInfo`, `restoreBackup`, `validateConsignment`
-- **VSS backup** — `newVssBackupClient`, `configureVssBackup`, `vssBackup`,
-  `vssBackupInfo`, `vssBackupClientEncryptionEnabled`, `vssDeleteBackup`,
-  `disableVssAutoBackup`, `restoreFromVss`
+- **Backup and contracts** — `backup`, `backupInfo`, `importContract`,
+  `exportContract`
+
+`*Begin` methods return an unsigned PSBT (or JSON with it); sign it with
+`signPsbt` or an external signer and pass the result to the matching `*End`.
+
+All 60 `rgblib_*` functions of the C FFI are wrapped in `binding.cc` and
+reachable through this API.
 
 ## Build and publish
 
@@ -134,48 +167,36 @@ If you are a maintainer and want to build and release this project from
 source:
 
 ```shell
-# Update the submodule to the desired rgb-lib tag
+# Fetch the pinned rgb-lib commit (the submodule tracks rgb-lib master)
 git submodule update --init --recursive
-cd rgb-lib && git checkout v0.3.0-beta.15 && cd ..
 
-# Install Node dependencies (cmake-bare, cmake-npm)
-npm install
+# Install Node dependencies (cmake-bare, cmake-npm) without the postinstall
+# download, since you are building the binaries yourself
+npm install --ignore-scripts
 
 # Cross-compile the Rust static library for all targets
+# (also regenerates rgblib.h and copies it to the repo root)
 bash scripts/build-ios.sh all
 
 # Build the .bare prebuilds via cmake-bare for each target
 bash scripts/build-prebuilds.sh
-
-# Upload assets to a GitHub Release
-gh release create v0.3.0-beta.15 \
-  lib/*/librgblibcffi.a prebuilds/*/utexo__rgb-lib-bare.bare
-
-# Publish to npm (maintainers only)
-npm publish
 ```
 
-CI/CD is configured in `.github/workflows/release.yml`: every tag of
-[rgb-lib] fires a `repository_dispatch` that builds all 8 targets, uploads
-assets, and publishes to npm automatically.
+To move to a newer rgb-lib, check out the wanted commit inside `rgb-lib/`,
+rebuild, and commit the submodule pointer together with the regenerated
+`rgblib.h`. If the C FFI signatures changed, update `binding.cc` and
+`index.js` to match.
 
-## Architecture
+Releases are made by `.github/workflows/release.yml` (manual run, or a
+`repository_dispatch` from rgb-lib). Its inputs:
 
-```
-rgb-lib (Rust)                  ← source of truth, as a submodule
-  └── bindings/c-ffi/           ← cbindgen → rgblib.h
-        └── cargo rustc          → librgblibcffi.a (static, per target)
-              ↑
-rgb-lib-bare (this repo)         ← cmake-bare + binding.cc
-  └── binding.cc                 ← wraps the C FFI with bare's <js.h> API
-  └── CMakeLists.txt             ← links librgblibcffi.a statically
-        ↓
-      utexo__rgb-lib-bare.bare   ← the loadable bare addon
-```
+- `rgb_lib_version` — the release tag and npm version (e.g. `v0.4.0-beta.0`)
+- `rgb_lib_ref` — optional rgb-lib commit, branch or tag to build; empty
+  builds the pinned submodule
 
-The key difference from [rgb-lib-nodejs]: node-gyp links dynamically at
-runtime, while cmake-bare links statically at build time. Everything else
-(the underlying `rgb-lib` Rust crate and the C FFI layer) is identical.
+The workflow builds all 8 targets, uploads them to a GitHub Release named
+after the version, sets the npm version, and publishes. The postinstall
+script downloads the assets of the release `v<package.json version>`.
 
 [Bare]: https://github.com/holepunchto/bare
 [bare]: https://github.com/holepunchto/bare
@@ -185,7 +206,7 @@ runtime, while cmake-bare links statically at build time. Everything else
 [wdk-wallet-rgb]: https://github.com/UTEXO-Protocol/wdk-wallet-rgb
 [rgb-sdk]: https://github.com/UTEXO-Protocol/rgb-sdk
 [rgb-lib]: https://github.com/UTEXO-Protocol/rgb-lib
-[rgb-lib-nodejs]: https://github.com/UTEXO-Protocol/rgb-lib-nodejs
+[rgb-lib-nodejs]: https://github.com/RGB-Tools/rgb-lib-nodejs
 [rgb-lib-swift]: https://github.com/UTEXO-Protocol/rgb-lib-swift
 [rgb-lib C FFI]: https://github.com/UTEXO-Protocol/rgb-lib/tree/master/bindings/c-ffi
 [C FFI]: https://github.com/UTEXO-Protocol/rgb-lib/tree/master/bindings/c-ffi

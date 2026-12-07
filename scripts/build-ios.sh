@@ -17,7 +17,8 @@ set -euo pipefail
 # Prerequisites:
 #   iOS:     Xcode, rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 #   Android: Android NDK, rustup target add aarch64-linux-android
-#   Source:  rgb-lib-nodejs at ../../rgb-lib-nodejs (or set CFFI_DIR env var)
+#   Source:  the rgb-lib submodule (git submodule update --init rgb-lib),
+#            or set CFFI_DIR to another rgb-lib/bindings/c-ffi checkout
 # ============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -26,10 +27,10 @@ MODE="${1:-ios}"
 
 # Allow overriding the C-FFI source directory
 if [ -z "${CFFI_DIR:-}" ]; then
-  CFFI_DIR="$(cd "$PKG_DIR/../../rgb-lib-nodejs/rgb-lib/bindings/c-ffi" 2>/dev/null && pwd)" || {
-    echo "ERROR: rgb-lib-nodejs not found at ../../rgb-lib-nodejs"
-    echo "  Either clone it there or set CFFI_DIR env var:"
-    echo "  CFFI_DIR=/path/to/rgb-lib-nodejs/rgb-lib/bindings/c-ffi bash $0"
+  CFFI_DIR="$(cd "$PKG_DIR/rgb-lib/bindings/c-ffi" 2>/dev/null && pwd)" || {
+    echo "ERROR: rgb-lib submodule not found at $PKG_DIR/rgb-lib"
+    echo "  Run: git submodule update --init rgb-lib"
+    echo "  Or set CFFI_DIR=/path/to/rgb-lib/bindings/c-ffi bash $0"
     exit 1
   }
 fi

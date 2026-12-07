@@ -9,9 +9,14 @@ on:
   workflow_dispatch:
     inputs:
       rgb_lib_version:
-        description: 'rgb-lib version (e.g. v0.3.0-beta.15)'
+        description: 'Release and npm version (e.g. v0.3.0-beta.18)'
         required: true
         type: string
+      rgb_lib_ref:
+        description: 'rgb-lib tag, branch or commit to build (empty = the commit pinned in the rgb-lib submodule)'
+        required: false
+        type: string
+        default: ''
 
 jobs:
   # ============================================================================
@@ -72,20 +77,25 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Resolve rgb-lib version
-        id: version
+      - name: Resolve rgb-lib ref
+        id: ref
         run: |
           if [ "${{ github.event_name }}" == "repository_dispatch" ]; then
-            echo "version=${{ github.event.client_payload.version }}" >> $GITHUB_OUTPUT
+            echo "ref=${{ github.event.client_payload.ref || github.event.client_payload.version }}" >> $GITHUB_OUTPUT
           else
-            echo "version=${{ inputs.rgb_lib_version }}" >> $GITHUB_OUTPUT
+            echo "ref=${{ inputs.rgb_lib_ref }}" >> $GITHUB_OUTPUT
           fi
 
+      # Without a ref the build uses the commit pinned in the submodule.
       - name: Pin rgb-lib submodule
+        if: steps.ref.outputs.ref != ''
         run: |
           cd rgb-lib
-          git fetch --tags
-          git checkout ${{ steps.version.outputs.version }}
+          git fetch --depth 1 origin "${{ steps.ref.outputs.ref }}"
+          git checkout FETCH_HEAD
+
+      - name: Show rgb-lib commit
+        run: git -C rgb-lib log -1 --format='%H %s'
 
       - name: Setup Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -116,7 +126,7 @@ jobs:
           if [ -n "${{ matrix.sdk }}" ]; then
             export SDKROOT=$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-path)
           fi
-          cargo rustc --release --target ${{ matrix.target }} --features camel_case,vss --crate-type staticlib
+          cargo rustc --release --target ${{ matrix.target }} --features camel_case --crate-type staticlib
           strip -S target/${{ matrix.target }}/release/librgblibcffi.a || true
 
       - name: Build (Android)
@@ -148,7 +158,7 @@ jobs:
           # bindgen needs the Android sysroot for non-arm64 targets
           export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$TOOLCHAIN/sysroot -target ${{ matrix.target }}24"
 
-          cargo rustc --release --target ${{ matrix.target }} --features camel_case,vss --crate-type staticlib
+          cargo rustc --release --target ${{ matrix.target }} --features camel_case --crate-type staticlib
           "$TOOLCHAIN/bin/llvm-strip" --strip-debug target/${{ matrix.target }}/release/librgblibcffi.a || true
 
       - name: Upload static lib artifact
@@ -240,6 +250,22 @@ jobs:
           BARE=$(find build-tmp -name "*.bare" -type f | head -1)
           mkdir -p prebuilds/${{ matrix.platform }}
           cp "$BARE" prebuilds/${{ matrix.platform }}/utexo__rgb-lib-bare.bare
+
+      # Google Play requires 64-bit native libraries to load on 16 KB page devices:
+      # every LOAD segment must be aligned to at least 16 KB (0x4000).
+      - name: Check 16 KB page alignment (Android 64-bit)
+        if: matrix.platform == 'android-arm64' || matrix.platform == 'android-x64'
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup_ndk.outputs.ndk-path }}
+        run: |
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-readelf"
+          BARE=prebuilds/${{ matrix.platform }}/utexo__rgb-lib-bare.bare
+          ALIGNS=$("$READELF" -lW "$BARE" | awk '$1 == "LOAD" { print $NF }')
+          if [ -z "$ALIGNS" ]; then echo "no LOAD segments found"; exit 1; fi
+          for ALIGN in $ALIGNS; do
+            if (( ALIGN < 16384 )); then echo "LOAD segment aligned to $ALIGN, expected 0x4000 or more"; exit 1; fi
+          done
+          echo "$(echo "$ALIGNS" | wc -l | tr -d ' ') LOAD segments aligned to 16 KB or more"
 
       - name: Upload prebuild artifact
         uses: actions/upload-artifact@v4

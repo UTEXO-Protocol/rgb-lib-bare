@@ -14,11 +14,17 @@ add_bare_module(rgb_lib_bare)
 # Android NDK sets -Wl,--no-undefined globally, which prevents js_* symbols
 # from being left unresolved. These symbols are provided by bare-kit at runtime.
 # Use --unresolved-symbols=ignore-all to override on Android.
+#
+# Segments are aligned to 16 KB so the addon loads on devices with 16 KB memory
+# pages (Android 15+), as Google Play requires for 64-bit apps. NDK r27 still
+# defaults to 4 KB; a 16 KB aligned library also loads on 4 KB devices.
 if(target MATCHES "android")
   target_link_options(
     ${rgb_lib_bare}_module
     PRIVATE
       "-Wl,--unresolved-symbols=ignore-all"
+      "-Wl,-z,max-page-size=16384"
+      "-Wl,-z,common-page-size=16384"
   )
 endif()
 

@@ -3,11 +3,20 @@ set -euo pipefail
 
 # Downloads pre-built static libraries and bare addon prebuilds
 # from GitHub Releases. Runs automatically via npm postinstall.
+#
+# The release tag is v<version from package.json>, so the binaries always
+# match the published JS. Set RGB_LIB_BARE_RELEASE to use another tag.
 
 REPO="UTEXO-Protocol/rgb-lib-bare"
-VERSION="v0.3.0-beta.17"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PKG_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+PKG_VERSION="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$PKG_DIR/package.json" | head -1)"
+if [ -z "$PKG_VERSION" ]; then
+  echo "[rgb-lib-bare] ERROR: could not read version from package.json"
+  exit 1
+fi
+VERSION="${RGB_LIB_BARE_RELEASE:-v$PKG_VERSION}"
 
 # Platform assets to download
 # Format: "github_asset_name:local_path"
