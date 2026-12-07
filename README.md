@@ -21,6 +21,9 @@ picks the correct one at install time.
 | Android x64     | `x86_64-linux-android`       | Static  |
 | Android x86     | `i686-linux-android`         | Static  |
 
+Android prebuilds are linked with 16 KB page alignment, so they load on
+16 KB page devices (Android 15+), as Google Play requires.
+
 ## Installation
 
 Requires Node.js 18+ for install scripts and [Bare] to run the addon.

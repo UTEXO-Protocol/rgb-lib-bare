@@ -48,6 +48,10 @@ compatible with 0.3.x.
   functions — none exist in the new C FFI.
 
 ### Fixed
+- Android prebuilds align their segments to 16 KB (`-z max-page-size=16384`),
+  so they load on 16 KB page devices (Android 15+) and pass Google Play's
+  16 KB requirement for 64-bit apps; NDK r27 linked them at 4 KB. The release
+  workflow checks the alignment of the arm64 and x64 prebuilds.
 - Rust-owned strings were freed with libc `free()`; now `free_string`.
 - Error strings from `CResult` leaked.
 - Using a wallet after `freeWallet` was a use-after-free; it now throws.

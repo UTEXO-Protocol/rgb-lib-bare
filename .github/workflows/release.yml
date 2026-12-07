@@ -251,6 +251,22 @@ jobs:
           mkdir -p prebuilds/${{ matrix.platform }}
           cp "$BARE" prebuilds/${{ matrix.platform }}/utexo__rgb-lib-bare.bare
 
+      # Google Play requires 64-bit native libraries to load on 16 KB page devices:
+      # every LOAD segment must be aligned to at least 16 KB (0x4000).
+      - name: Check 16 KB page alignment (Android 64-bit)
+        if: matrix.platform == 'android-arm64' || matrix.platform == 'android-x64'
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup_ndk.outputs.ndk-path }}
+        run: |
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-readelf"
+          BARE=prebuilds/${{ matrix.platform }}/utexo__rgb-lib-bare.bare
+          ALIGNS=$("$READELF" -lW "$BARE" | awk '$1 == "LOAD" { print $NF }')
+          if [ -z "$ALIGNS" ]; then echo "no LOAD segments found"; exit 1; fi
+          for ALIGN in $ALIGNS; do
+            if (( ALIGN < 16384 )); then echo "LOAD segment aligned to $ALIGN, expected 0x4000 or more"; exit 1; fi
+          done
+          echo "$(echo "$ALIGNS" | wc -l | tr -d ' ') LOAD segments aligned to 16 KB or more"
+
       - name: Upload prebuild artifact
         uses: actions/upload-artifact@v4
         with:
