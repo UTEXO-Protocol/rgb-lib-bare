@@ -224,7 +224,9 @@ jobs:
         if: ${{ !startsWith(matrix.platform, 'android-') }}
         run: |
           rm -rf build-tmp && mkdir -p build-tmp
+          # Release: cmake-bare dead-strips the code no export reaches and strips symbols
           cmake -B build-tmp -S . \
+            -DCMAKE_BUILD_TYPE=Release \
             -Dcmake-bare_DIR="$PWD/node_modules/cmake-bare" \
             -Dcmake-npm_DIR="$PWD/node_modules/cmake-npm" \
             ${{ matrix.cmake_args }}
@@ -239,7 +241,9 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.setup_ndk.outputs.ndk-path }}
         run: |
           rm -rf build-tmp && mkdir -p build-tmp
+          # Release: cmake-bare links with --gc-sections and --strip-all
           cmake -B build-tmp -S . \
+            -DCMAKE_BUILD_TYPE=Release \
             -Dcmake-bare_DIR="$PWD/node_modules/cmake-bare" \
             -Dcmake-npm_DIR="$PWD/node_modules/cmake-npm" \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
@@ -248,8 +252,18 @@ jobs:
             -DANDROID_ALLOW_UNDEFINED_SYMBOLS=TRUE
           cmake --build build-tmp
           BARE=$(find build-tmp -name "*.bare" -type f | head -1)
+          OUT=prebuilds/${{ matrix.platform }}/utexo__rgb-lib-bare.bare
           mkdir -p prebuilds/${{ matrix.platform }}
-          cp "$BARE" prebuilds/${{ matrix.platform }}/utexo__rgb-lib-bare.bare
+          cp "$BARE" "$OUT"
+
+          # The stripped addon must still export what Bare loads it by
+          LLVM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin"
+          echo "addon: $(stat -f %z "$OUT") bytes"
+          for SYMBOL in bare_register_module_v0 bare_get_module_name_v0; do
+            if ! "$LLVM/llvm-nm" -D --defined-only "$OUT" | grep -qw "$SYMBOL"; then
+              echo "$SYMBOL is not exported"; exit 1
+            fi
+          done
 
       # Google Play requires 64-bit native libraries to load on 16 KB page devices:
       # every LOAD segment must be aligned to at least 16 KB (0x4000).

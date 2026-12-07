@@ -6,9 +6,11 @@ Node.js is used for installation and builds, not as a runtime.
 
 ## Platform support
 
-Bindings are pre-built and distributed as a **single package** containing
-static libraries (`.a`) for all supported targets. The cmake-bare build system
-picks the correct one at install time.
+The addon is pre-built for every target below. The npm package holds the
+JavaScript and the sources; its postinstall downloads the prebuilt addons
+(`.bare`) of all targets from the GitHub Release of the same version, and Bare
+loads the one for the platform it runs on. The Rust static libraries (`.a`) are
+only needed to build the addon from source.
 
 | Platform        | Target                       | Linking |
 |-----------------|------------------------------|---------|
@@ -32,8 +34,22 @@ Requires Node.js 18+ for install scripts and [Bare] to run the addon.
 npm install @utexo/rgb-lib-bare
 ```
 
-Postinstall downloads the static libraries and addon prebuilds from GitHub Releases.
-No Rust toolchain is needed. WDK users install [@utexo/wdk-wallet-rgb][wdk-wallet-rgb] instead.
+Postinstall downloads the prebuilt addons of every platform from the GitHub
+Release of the package's version, so an app can be packaged for iOS and
+Android from any machine. No Rust toolchain is needed. To download only some
+platforms, list them in `RGB_LIB_BARE_PLATFORMS` (names as in `prebuilds/`):
+
+```sh
+RGB_LIB_BARE_PLATFORMS=ios-arm64,android-arm64 npm install
+```
+
+To build the addon from source, also download the static libraries:
+
+```sh
+RGB_LIB_BARE_STATIC=1 bash node_modules/@utexo/rgb-lib-bare/scripts/download-libs.sh
+```
+
+WDK users install [@utexo/wdk-wallet-rgb][wdk-wallet-rgb] instead.
 
 ## Usage
 
@@ -196,7 +212,8 @@ Releases are made by `.github/workflows/release.yml` (manual run, or a
 
 The workflow builds all 8 targets, uploads them to a GitHub Release named
 after the version, sets the npm version, and publishes. The postinstall
-script downloads the assets of the release `v<package.json version>`.
+script downloads the prebuilt addons of the release `v<package.json version>`
+(and its static libraries with `RGB_LIB_BARE_STATIC=1`).
 
 [Bare]: https://github.com/holepunchto/bare
 [bare]: https://github.com/holepunchto/bare

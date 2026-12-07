@@ -8,7 +8,7 @@ set -euo pipefail
 #
 # Prerequisites:
 #   - npm install (cmake-bare, cmake-npm, require-addon)
-#   - Static libraries in lib/ (run build-ios.sh or download-libs.sh first)
+#   - Static libraries in lib/ (run build-ios.sh, or RGB_LIB_BARE_STATIC=1 download-libs.sh, first)
 #   - CMake 3.25+
 #   - Xcode with iOS SDK
 
@@ -21,7 +21,7 @@ cd "$PKG_DIR"
 for target in ios-arm64 ios-arm64-simulator ios-x64-simulator darwin-arm64; do
   if [ ! -f "lib/$target/librgblibcffi.a" ]; then
     echo "ERROR: lib/$target/librgblibcffi.a not found"
-    echo "  Run: bash scripts/build-ios.sh  OR  bash scripts/download-libs.sh"
+    echo "  Run: bash scripts/build-ios.sh  OR  RGB_LIB_BARE_STATIC=1 bash scripts/download-libs.sh"
     exit 1
   fi
 done
@@ -52,6 +52,7 @@ build_target() {
   mkdir -p "$BUILD_DIR"
 
   CMAKE_ARGS=(
+    -DCMAKE_BUILD_TYPE=Release
     -Dcmake-bare_DIR="$PKG_DIR/node_modules/cmake-bare"
     -Dcmake-npm_DIR="$PKG_DIR/node_modules/cmake-npm"
   )

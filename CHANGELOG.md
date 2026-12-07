@@ -28,6 +28,20 @@ compatible with 0.3.x.
   `issueAssetCFA`, `issueAssetUDA`, `issueAssetIFA`, `issueAssetBFA`.
 - `scripts/download-libs.sh` takes the release tag from `package.json`
   (override with `RGB_LIB_BARE_RELEASE`).
+- The postinstall downloads only the prebuilt addons (`.bare`, every platform),
+  not the static libraries (about 1.3 GB), which only building from source
+  needs: set `RGB_LIB_BARE_STATIC=1` to download them. CMake stops with a clear
+  error when a target's static library is missing.
+- `RGB_LIB_BARE_PLATFORMS` (e.g. `ios-arm64,android-arm64`) limits the
+  download to some platforms; all of them by default.
+- Prebuilds are built as `Release`, so cmake-bare drops the code no export
+  reaches and strips the symbols (`--gc-sections --strip-all` on Android,
+  `-dead_strip -S -x` on Apple): the macOS addon goes from 101 MB to 40 MB. The
+  release workflow checks that the Android addons still export the module.
+- `scripts/download-libs.sh` downloads each asset to a temporary file and
+  renames it once complete, so an interrupted download is no longer taken as
+  present on the next run; it uses curl only (with retries), as an installed
+  but logged-out `gh` made the install fail.
 - `scripts/build-ios.sh` builds from the submodule by default.
 - CI: new optional `rgb_lib_ref` input; builds with `--features camel_case`.
 
