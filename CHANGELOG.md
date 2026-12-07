@@ -16,11 +16,16 @@ compatible with 0.3.x.
   commit `93ee51c`); `rgblib.h` regenerated from its C FFI.
 - `binding.cc` rewritten: arguments are type-checked before any native
   call, and every C FFI function (60 `rgblib_*`) is wrapped.
-- `index.js` rewritten: methods take arguments in C FFI order, accept
-  objects or JSON strings for structured values and `number`/`bigint`/string
-  for amounts, and return parsed JSON where rgb-lib returns JSON. Integers
-  above 2^53 are written and read without loss (`bigint`).
-- `goOnline` now returns plain data (`Online`), with no native resource.
+- `index.js` rewritten in the style of the official Node.js bindings
+  (rgb-lib-nodejs `wrapper.js`): methods take arguments in C FFI order, every
+  argument must be given (`null` for an optional one) and is checked against
+  its type, and integers are `BigInt` both as arguments and in the results,
+  checked against the range of their Rust type. Structured values are
+  objects; results rgb-lib returns as JSON are parsed.
+- `goOnline` returns the plain object `{ id }`, with no native resource, and
+  requires `proxyAuthKeys` and `evmChains` (which may be empty).
+- Issuance methods are named as in rgb-lib-nodejs: `issueAssetNIA`,
+  `issueAssetCFA`, `issueAssetUDA`, `issueAssetIFA`, `issueAssetBFA`.
 - `scripts/download-libs.sh` takes the release tag from `package.json`
   (override with `RGB_LIB_BARE_RELEASE`).
 - `scripts/build-ios.sh` builds from the submodule by default.
@@ -32,13 +37,15 @@ compatible with 0.3.x.
   `importContract`, `exportContract`.
 - Module functions `checkIndexerUrl`, `inspectConsignment`,
   `inspectFascia`.
-- `AssetSchema.Ifa`, `AssetSchema.Bfa`, `WitnessVersion`.
+- `AssetSchema.Ifa`, `AssetSchema.Bfa`, `BitcoinNetwork.SignetCustom`, and the
+  `Encryption`, `ReceiveAmountPolicy`, `SyncKeychain`, `SyncStrategy` and
+  `WitnessVersion` enums.
+- `WalletData` and `SinglesigKeys`, which check a plain object and return it.
 
 ### Removed
 - `Invoice` (`invoiceNew`, `invoiceString`), `dropOnline`,
   `validateConsignmentOffchain`, address rotation, and all VSS backup
   functions — none exist in the new C FFI.
-- SWIG-style uppercase aliases.
 
 ### Fixed
 - Rust-owned strings were freed with libc `free()`; now `free_string`.
