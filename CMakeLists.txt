@@ -40,10 +40,20 @@ target_include_directories(
     "${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
-# Link precompiled Rust static library for current target
+# Link precompiled Rust static library for current target. npm install only
+# downloads the prebuilt addons, so building from source needs the static
+# libraries first.
+set(rgblibcffi_path "${CMAKE_CURRENT_SOURCE_DIR}/lib/${target}/librgblibcffi.a")
+if(NOT EXISTS "${rgblibcffi_path}")
+  message(FATAL_ERROR
+    "${rgblibcffi_path} not found. Download the static libraries with "
+    "'RGB_LIB_BARE_STATIC=1 bash scripts/download-libs.sh' or build them with "
+    "'bash scripts/build-ios.sh'.")
+endif()
+
 add_library(rgblibcffi STATIC IMPORTED)
 set_target_properties(rgblibcffi PROPERTIES
-  IMPORTED_LOCATION "${CMAKE_CURRENT_SOURCE_DIR}/lib/${target}/librgblibcffi.a"
+  IMPORTED_LOCATION "${rgblibcffi_path}"
 )
 
 target_link_libraries(
