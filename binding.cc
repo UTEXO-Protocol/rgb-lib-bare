@@ -405,7 +405,7 @@ WRAP(check_indexer_url, "sos", string, rgblib_check_indexer_url(a.s(0), a.s(1), 
 // inspectConsignment(consignmentPath, bundleFilterJson)
 WRAP(inspect_consignment, "ss", string, rgblib_inspect_consignment(a.s(0), a.s(1)))
 // inspectFascia(psbt, fasciaPath, entropy, maxFasciaSize, maxBundles, bitcoinNetwork)
-WRAP(inspect_fascia, "ssosss", string, rgblib_inspect_fascia(a.s(0), a.s(1), a.s(2), a.s(3), a.s(4), a.s(5)))
+WRAP(inspect_fascia, "ssossso", string, rgblib_inspect_fascia(a.s(0), a.s(1), a.s(2), a.s(3), a.s(4), a.s(5), a.s(6)))
 // validateConsignment(consignmentPath, indexerConfigJson, evmRpcUrlsJson,
 //                     minConfirmations, validationOptionsJson)
 WRAP(validate_consignment, "sssos", string, rgblib_validate_consignment(a.s(0), a.s(1), a.s(2), a.s(3), a.s(4)))

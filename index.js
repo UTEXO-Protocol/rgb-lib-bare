@@ -939,18 +939,20 @@ function inspectConsignment (consignmentPath, bundleFilter) {
   return parseJson(binding.inspectConsignment(consignmentPath, stringifyJson(bundleFilter)))
 }
 
-function inspectFascia (psbt, fasciaPath, entropy, maxFasciaSize, maxBundles, bitcoinNetwork) {
-  validateTypes({ psbt, fasciaPath, entropy, maxFasciaSize, maxBundles, bitcoinNetwork }, {
+function inspectFascia (psbt, fasciaPath, entropy, maxFasciaSize, maxBundles, bitcoinNetwork, assetSchemas) {
+  validateTypes({ psbt, fasciaPath, entropy, maxFasciaSize, maxBundles, bitcoinNetwork, assetSchemas }, {
     psbt: 'string',
     fasciaPath: 'string',
     entropy: 'u64?',
     maxFasciaSize: 'u64',
     maxBundles: 'u32',
-    bitcoinNetwork: 'string'
+    bitcoinNetwork: 'string',
+    assetSchemas: 'object?'
   })
-  validateEnumValues({ bitcoinNetwork }, { bitcoinNetwork: BitcoinNetwork })
+  validateEnumValues({ bitcoinNetwork, assetSchemas: assetSchemas && Object.values(assetSchemas) },
+    { bitcoinNetwork: BitcoinNetwork, assetSchemas: AssetSchema })
   return parseJson(binding.inspectFascia(psbt, fasciaPath, serializeInteger(entropy), serializeInteger(maxFasciaSize),
-    serializeInteger(maxBundles), bitcoinNetwork))
+    serializeInteger(maxBundles), bitcoinNetwork, stringifyOptionalJson(assetSchemas)))
 }
 
 function validateConsignment (consignmentPath, indexerConfig, evmRpcUrls, minConfirmations, options) {
