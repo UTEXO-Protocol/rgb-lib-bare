@@ -1,6 +1,7 @@
 # RGB Lib Bare bindings
 
 Native [Bare] addon for [rgb-lib], used by [@utexo/wdk-wallet-rgb][wdk-wallet-rgb].
+Uses [RGB-Tools/rgb-lib 0.3.0-beta.8](https://github.com/RGB-Tools/rgb-lib/releases/tag/0.3.0-beta.8), pinned at `5006b03`.
 Wraps the pinned Rust library's [C FFI] and links it statically into a `.bare` addon.
 Node.js is used for installation and builds, not as a runtime.
 
