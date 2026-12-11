@@ -174,7 +174,8 @@ struct CResultString rgblib_inspect_fascia(const char *psbt,
                                            const char *entropy,
                                            const char *max_fascia_size,
                                            const char *max_bundles,
-                                           const char *bitcoin_network);
+                                           const char *bitcoin_network,
+                                           const char *asset_schemas);
 
 struct CResultString rgblib_invoice_data(const char *invoice_string);
 

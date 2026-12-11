@@ -1,6 +1,7 @@
 # RGB Lib Bare bindings
 
 Native [Bare] addon for [rgb-lib], used by [@utexo/wdk-wallet-rgb][wdk-wallet-rgb].
+Uses [RGB-Tools/rgb-lib 0.3.0-beta.8](https://github.com/RGB-Tools/rgb-lib/releases/tag/0.3.0-beta.8).
 Wraps the pinned Rust library's [C FFI] and links it statically into a `.bare` addon.
 Node.js is used for installation and builds, not as a runtime.
 
@@ -183,7 +184,7 @@ If you are a maintainer and want to build and release this project from
 source:
 
 ```shell
-# Fetch the pinned rgb-lib commit (the submodule tracks rgb-lib master)
+# Fetch the pinned rgb-lib release (the submodule points at RGB-Tools/rgb-lib)
 git submodule update --init --recursive
 
 # Install Node dependencies (cmake-bare, cmake-npm) without the postinstall
@@ -222,8 +223,8 @@ script downloads the prebuilt addons of the release `v<package.json version>`
 [Tether WDK]: https://github.com/tetherto/wdk
 [wdk-wallet-rgb]: https://github.com/UTEXO-Protocol/wdk-wallet-rgb
 [rgb-sdk]: https://github.com/UTEXO-Protocol/rgb-sdk
-[rgb-lib]: https://github.com/UTEXO-Protocol/rgb-lib
+[rgb-lib]: https://github.com/RGB-Tools/rgb-lib
 [rgb-lib-nodejs]: https://github.com/RGB-Tools/rgb-lib-nodejs
 [rgb-lib-swift]: https://github.com/UTEXO-Protocol/rgb-lib-swift
-[rgb-lib C FFI]: https://github.com/UTEXO-Protocol/rgb-lib/tree/master/bindings/c-ffi
-[C FFI]: https://github.com/UTEXO-Protocol/rgb-lib/tree/master/bindings/c-ffi
+[rgb-lib C FFI]: https://github.com/RGB-Tools/rgb-lib/tree/master/bindings/c-ffi
+[C FFI]: https://github.com/RGB-Tools/rgb-lib/tree/master/bindings/c-ffi

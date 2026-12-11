@@ -6,7 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 while pre-`1.0`.
 
-## [0.4.0-beta.0] — Unreleased
+## [0.4.0-beta.1] — Unreleased
+
+Moves to the rgb-lib release `0.3.0-beta.8`.
+
+### Changed
+- `rgb-lib` submodule now points at RGB-Tools/rgb-lib, pinned to the tag
+  `0.3.0-beta.8` (commit `5006b03`); `rgblib.h` regenerated from its C FFI.
+- `inspectFascia` takes a seventh argument, `assetSchemas` (`null`, or an
+  object mapping asset ids to `AssetSchema` values): the transitions of each
+  listed asset are checked against its schema, and every inspected operation
+  reports `checkedSchema`.
+
+### rgb-lib changes that reach the JS API
+- A wallet directory can be opened by one `Wallet` at a time: opening it
+  again before `drop()` fails with `WalletAlreadyOpen`.
+- `blindReceive` and `witnessReceive` accept at most 1 transport endpoint,
+  and a send can't mix proxy and out-of-band recipients.
+- `sendEnd` fails with `SendCancelled` when an earlier attempt could not post
+  the consignment and the signed TX was revoked; a new send is needed.
+- `restoreBackup` fails with `WalletRestoreIncomplete` if a restore was
+  interrupted; restore the backup again.
+- `validateConsignment` options take `inspect` (a bundle filter) and the
+  result has `inspection`; a mined witness reports its `blockHash`; inspected
+  operations have `checkedSchema`.
+
+## [0.4.0-beta.0] — 2026-12-07
 
 Moves to UTEXO-Protocol/rgb-lib master. The JS API is rewritten and is not
 compatible with 0.3.x.
